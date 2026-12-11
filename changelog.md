@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Brine-side columns in every dispatch table (`rep_dispatch_<year>.csv`,
+  `dispatch_hourly_<year>.csv`, the `dispatch_<year>` sheets, and `dispatch_<year>.csv` of
+  the full model, now written for every milestone): `Geo_mode`, `revORC_ORC_modules`,
+  `revORC_HP_modules`, `revORC_mode`, `Brine_heat_MW`, `T_reinjection_C`. Formulas and mode
+  codes in `src/dh_multiyear/brine.py`. Test references regenerated: only the new columns
+  were added, objective, capacities and the existing columns are unchanged.
 - Per-milestone brine resource: year-headed columns in the `Geothermal Resource` sheet
   override the `value` column for that milestone (e.g. a declining `T_prod` from a reservoir
   model). Direct-use ceiling, mode coupling, HTHP COP and revORC maps are evaluated per
