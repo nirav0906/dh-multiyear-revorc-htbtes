@@ -327,6 +327,8 @@ is derived from the same flow and floor.
 | with a field: `btes_timeseries.xlsx`, `btes_<year>.png`, `btes_horizon.png`, `btes_operation_<year>.png` | storage state, charge and discharge over every year of the horizon |
 
 `run.log` is the complete log of the run, including every input override and derived capacity.
+Every file and column, with units and the brine-side formulas, is listed in
+[`output_contract.md`](output_contract.md).
 
 ## 8. Reproducing the paper runs
 
@@ -411,6 +413,54 @@ Pipeline, all in `data/btes/`:
 Shipped generator outputs: labels `t106` (measured network) and `t106s10` (10 K colder
 network), from which the `_vfa` and `_vf` libraries were built with `--k-wall`. These files
 contain the storage state and daily storage energy of the simulation.
+
+### 10.1 What the shipped libraries are valid for
+
+Every library in `data/btes/` was generated for the Munich case and is only valid for it:
+
+| Assumption | Value in the libraries | Where it enters |
+|---|---|---|
+| charge temperature | 106 °C, the wellhead brine temperature of the `Geothermal Resource` sheet, for all 20 simulated years | `--t-charge` of the generator; also the storage wall cap `Tmax` |
+| discharge | directly to the network when the outlet is at least 80 °C (`--t-use-min`), measured network profile (`none`, `_vfa`) or that profile 10 K colder (`_s10`, `_vf`) | `--net-profile`, `--net-shift` |
+| discharge flow | 0.0517 kg/s per borehole fixed (`none`, `_s10`); 0.0517 … 0.30 kg/s with the borehole-wall feedthrough (`_vfa`, `_vf`) | `--m-dis`, `--variable-flow`, `--m-max`, `--k-wall` |
+| charge flow | 0.30 kg/s per borehole | constant `M_CH_PER_BH` in the generator |
+| ground | λ 3.70 W/m/K, ρc 2.537 MJ/m³/K, 11.25 °C undisturbed | constants at the top of the generator |
+| geometry | hex-packed disc, 200 m deep, 3 m spacing, 50 … 500 boreholes | `-N`, `--H`, `--B`, `--layout` |
+| cost | drilling 70 EUR/m, 50 a lifetime, 2.03 EUR/MWh discharge, 4 EUR/MWh_cap/a fixed O&M | generator constant, `build_model_library.py` options |
+
+The age blocks (`'0'` … `'3'`, 5 years each) describe the warm-up of the ground under this
+charge regime; the dispatch model picks the block of each milestone. Nothing in the library
+reacts to the inputs of a run: a different brine temperature, a different network, or
+different flows need a regenerated library, otherwise the storage behaves as if it were still
+charged at 106 °C into the Munich network. In particular, a production temperature that
+declines over the milestones (year columns of the `Geothermal Resource` sheet) is not
+reflected in the storage: the generator simulates one charge temperature for all 20 years. A
+charge trajectory per milestone would need one simulation per trajectory and is not
+supported yet.
+
+### 10.2 Regenerating a library
+
+For a new brine temperature `T` (°C), a network profile `my_profiles.xlsx` and the field sizes
+of interest, with the Munich flows and ground (about 90 s per size, the g-function is cached):
+
+```bash
+cd data/btes
+for N in 100 150 200 250 300; do
+  python gen/make_btes_design.py -N $N --H 200 --B 3.0 --label t${T} \
+      --t-charge $T --variable-flow --m-max 0.30 \
+      --net-profile ../my_profiles.xlsx            # add --net-shift 10 for a 10 K colder network
+done
+python gen/build_model_library.py --label t${T} --k-wall --out-suffix _t${T}
+```
+
+This writes `design_library_t<T>.json` and `btes_hourly_params_t<T>_n<N>.json`. Select them
+with `BTES_LIB_SUFFIX=_t<T>` and the size with `BTES_DESIGN_N`. Leave out `--variable-flow`
+and `--k-wall` for the fixed-flow variant; change the ground or cost constants at the top of
+`gen/make_btes_design.py` for another site. `gen/plot_btes_simulation.py` plots the simulated
+20 years of a design (temperatures, charge and discharge), and `validation/validate_field.py`
+replays a monitored field (Emmaboda) to check the storage model. Keep the generator label and
+the suffix in the run folder's `run.log` (the library path is logged) so a result can be traced
+to its library.
 
 ## 11. Setting the model up for your own system
 
