@@ -101,7 +101,7 @@ def set_cpu_affinity():
 # ── Paths ─────────────────────────────────────────────────────────────────────
 _CASE_DIR     = Path(__file__).parent.resolve()          # paper2_munich/
 
-from dh_multiyear.data_loader import load_all_munich_data, build_uc_params
+from dh_multiyear.data_loader import load_all_munich_data, build_uc_params, network_temperatures
 from dh_multiyear.models.rd_model import DistrictHeatingModel
 from dh_multiyear.utils.solver import get_solver_name
 from dh_multiyear.colors import TECH_COLORS, get_color
@@ -1066,13 +1066,18 @@ def save_computational_params(model, results_raw, solve_wall_time, results_dir):
 
 
 # ── SAPHEA three-mode coupling ────────────────────────────────────────────────
-def _build_saphea_coupling(model, demand, resource):
+def _build_saphea_coupling(model, demand, resource_by_p):
     """
     Post-build: SAPHEA three-mode dispatch for geothermal + HTHP.
 
-    All capacities and the COP are DERIVED from ``resource`` (the 'Geothermal
-    Resource' sheet): brine_mass_flow, brine_cp, T_prod, T_inject_min,
-    T_return_design, direct_hx_pinch, carnot_eta, T_supply_design.
+    All capacities and the COP are DERIVED from ``resource_by_p`` — a dict
+    ``{investment_year: resource}`` where each ``resource`` is the 'Geothermal
+    Resource' sheet for that milestone (brine_mass_flow, brine_cp, T_prod,
+    T_inject_min, T_return_design, direct_hx_pinch, carnot_eta, T_supply_design).
+    Year-headed columns in the sheet let the brine (e.g. a declining T_prod)
+    change between milestones; likewise ``supply_temp_<year>`` /
+    ``return_temp_<year>`` columns in the DH workbook give each milestone its
+    own network temperatures (see ``network_temperatures``).
 
     Two binary variables select the operating mode per (period, d, h):
       y_ci=0, y_ti=0  →  Direct Use (DU):
@@ -1105,18 +1110,22 @@ def _build_saphea_coupling(model, demand, resource):
     n_rep = model.tsa['n_rep_days']
     years = sorted(model.investment_years)
 
-    # ── Resource inputs & design capacities (from the 'Geothermal Resource' sheet) ──
+    # ── Resource inputs & design capacities (from the 'Geothermal Resource' sheet),
+    #    one set per investment milestone ──
+    res_p    = {p_: resource_by_p[p_] for p_ in years}
+    design_p = {p_: derive_saphea_capacities(res_p[p_]) for p_ in years}
+    T_prod_p = {p_: float(res_p[p_]["T_prod"]) for p_ in years}
+    # Base-period scalars (first milestone) for log/error text
+    resource = res_p[years[0]]
+    design   = design_p[years[0]]
     mdot    = resource["brine_mass_flow"]
-    cp      = resource["brine_cp"]
     T_prod  = resource["T_prod"]
     T_min   = resource["T_inject_min"]
-    PINCH_K = resource["direct_hx_pinch"]
-    eta     = resource["carnot_eta"]
-    design  = derive_saphea_capacities(resource)
-    Q_geo_du_design = design["Q_geo_du"]      # plant rating cap for DU
-    Q_evap_ti       = design["Q_evap_ti"]     # full-brine TI evaporator
+    Q_geo_du_design = design["Q_geo_du"]      # plant rating cap for DU (base period)
+    _q_du_design_rng = (min(d_["Q_geo_du"] for d_ in design_p.values()),
+                        max(d_["Q_geo_du"] for d_ in design_p.values()))
 
-    def _q_brine(dT):                                  # brine heat for a ΔT → MW
+    def _q_brine(dT, mdot, cp):                        # brine heat for a ΔT → MW
         return mdot * cp * max(dT, 0.0) / 1000.0
 
     # ── Average supply & return temperature per (period, rep_day, hour) from the
@@ -1126,10 +1135,11 @@ def _build_saphea_coupling(model, demand, resource):
     #    milestone has its OWN day→rep mapping, so all derived quantities are
     #    period-indexed; in 'joint' mode the periods share one mapping and the
     #    values simply repeat. ──
-    supply_arr = demand['supply_temp'].values    # measured T_VL_FW_C, °C
-    return_arr = demand['return_temp'].values     # measured T_RL_FW_C, °C
     rep_supply, rep_return = {}, {}              # period → (n_rep, 24) arrays
+    supply_max_all = -np.inf                     # over all periods (TI note below)
     for p_ in years:
+        supply_arr, return_arr = network_temperatures(demand, p_)   # °C, per milestone
+        supply_max_all = max(supply_max_all, float(np.max(supply_arr)))
         d2r = model.tsa_by_period[p_]['day_to_rep']
         sum_s = np.zeros((n_rep, 24)); sum_r = np.zeros((n_rep, 24))
         cnt   = np.zeros((n_rep, 24))
@@ -1155,6 +1165,12 @@ def _build_saphea_coupling(model, demand, resource):
     ci_hp_ceiling = {}      # MW, max HTHP output the brine can support per (p,d,h)
     cop_standard_log = []
     for p_ in years:
+        _r = res_p[p_]
+        mdot_, cp_   = _r["brine_mass_flow"], _r["brine_cp"]
+        T_prod_, T_min_ = T_prod_p[p_], _r["T_inject_min"]
+        PINCH_K, eta = _r["direct_hx_pinch"], _r["carnot_eta"]
+        Q_du_design_ = design_p[p_]["Q_geo_du"]     # plant rating cap for DU
+        Q_evap_ti    = design_p[p_]["Q_evap_ti"]    # full-brine TI evaporator
         for d in range(n_rep):
             for h in range(24):
                 T_s    = float(rep_supply[p_][d, h])
@@ -1162,19 +1178,19 @@ def _build_saphea_coupling(model, demand, resource):
                 T_woHP = T_ret + PINCH_K                   # CI direct-HX brine exit
 
                 # Hourly geo heat (return-temp dependent); DU capped at plant rating
-                q_du = min(_q_brine(T_prod - T_ret), Q_geo_du_design)
-                q_ci = _q_brine(T_prod - T_woHP)
+                q_du = min(_q_brine(T_prod_ - T_ret, mdot_, cp_), Q_du_design_)
+                q_ci = _q_brine(T_prod_ - T_woHP, mdot_, cp_)
                 q_geo_du[(p_, d, h)]  = q_du
                 geo_delta[(p_, d, h)] = q_du - q_ci
 
                 # COP (supply-temp driven; evaporator cold end = geological injection floor)
-                dT_lift      = max(T_s - T_min, 1.0)
+                dT_lift      = max(T_s - T_min_, 1.0)
                 cop_saphea   = eta * (T_s + 273.15) / dT_lift
                 cop_standard = cop_saphea + 1.0
 
                 # CI coupling ratio = (evap ΔT / direct ΔT) × (1 + 1/COP), all hourly
-                dT_evap_ci = T_woHP - T_min
-                dT_direct  = T_prod - T_woHP
+                dT_evap_ci = T_woHP - T_min_
+                dT_direct  = T_prod_ - T_woHP
                 ratio_ci   = (dT_evap_ci / dT_direct) * (1.0 + 1.0 / cop_saphea)
                 q_hp_ti    = Q_evap_ti * (1.0 + 1.0 / cop_saphea)   # full-brine TI ceiling
 
@@ -1194,7 +1210,7 @@ def _build_saphea_coupling(model, demand, resource):
     # ti_required = 1 → T_supply > T_prod → force y_ti=1, block DU and CI.
     # ti_required = 0 → T_supply ≤ T_prod → block y_ti, let optimizer choose DU/CI.
     ti_req = {
-        (p_, d, h): int(float(rep_supply[p_][d, h]) > T_prod)
+        (p_, d, h): int(float(rep_supply[p_][d, h]) > T_prod_p[p_])
         for p_ in years for d in range(n_rep) for h in range(24)
     }
     m.ti_required = pyo.Param(m.PERIODS, m.REP_DAYS, m.HOURS, initialize=ti_req, within=pyo.Binary)
@@ -1202,7 +1218,7 @@ def _build_saphea_coupling(model, demand, resource):
     n_ti_slots = sum(ti_req.values())
     logger.info(
         f"  TI required in {n_ti_slots}/{len(ti_req)} rep (day,hour) slots "
-        f"(T_supply > T_prod={T_prod:.0f}°C)"
+        f"(T_supply > T_prod={min(T_prod_p.values()):.0f}–{max(T_prod_p.values()):.0f}°C)"
     )
 
     # ── Brine-physical maxima (derived) vs the installed capacities ──────────────
@@ -1245,7 +1261,9 @@ def _build_saphea_coupling(model, demand, resource):
     )
 
     # Stash design values for downstream reporting (economics table, plots).
-    model._saphea_design = design
+    model._saphea_design = design              # base period (first milestone)
+    model._saphea_design_by_p = design_p       # per milestone
+    model._geo_resource_by_p = res_p
 
     # ── Mode binary variables ──
     m.y_ci = pyo.Var(m.PERIODS, m.REP_DAYS, m.HOURS, domain=pyo.Binary)   # Capacity Increase
@@ -1326,7 +1344,7 @@ def _build_saphea_coupling(model, demand, resource):
     )
     logger.info(
         f"  DU : geo ≤ {min(du_vals):.2f}–{max(du_vals):.2f} MW  "
-        f"(return-temp dependent, capped at {Q_geo_du_design:.2f} MW),  HTHP = 0"
+        f"(return-temp dependent, capped at {_q_du_design_rng[0]:.2f}–{_q_du_design_rng[1]:.2f} MW),  HTHP = 0"
     )
     logger.info(
         f"  CI : geo ≤ {min(ci_vals):.2f}–{max(ci_vals):.2f} MW,  HTHP ≤ geo×ratio  "
@@ -1337,10 +1355,10 @@ def _build_saphea_coupling(model, demand, resource):
         f"(brine-limited {min(ti_vals):.1f}–{max(ti_vals):.1f} MW; "
         f"capped at {_q_hthp_max:.2f} MW by installed capacity)"
     )
-    if T_prod >= max(demand['supply_temp'].values):
+    if min(T_prod_p.values()) >= supply_max_all:
         logger.info(
             f"  Note: TI inactive for this case "
-            f"(T_prod={T_prod:.0f}°C ≥ max T_supply={max(demand['supply_temp'].values):.1f}°C)"
+            f"(min T_prod={min(T_prod_p.values()):.0f}°C ≥ max T_supply={supply_max_all:.1f}°C)"
         )
 
 
@@ -1449,7 +1467,7 @@ def _add_grid_capacity_charge(model, fee_eur_per_kW_yr: float, k_pump: float = 0
         f"({len(m.PERIODS) * len(m.REP_DAYS) * 24} constraints)")
 
 
-def _build_revorc(model, demand, resource, cfg):
+def _build_revorc(model, demand, resource_by_p, cfg):
     """
     Post-build: revORC dispatch, brine competition and ORC revenue.
 
@@ -1528,18 +1546,23 @@ def _build_revorc(model, demand, resource, cfg):
 
     # Per-period surrogate maps: under per-period TSA each milestone has its own
     # day→rep mapping, hence its own rep ambient/supply/return profiles and its
-    # own (d,h) maps. Deduped by TSA object identity so 'joint' mode evaluates
-    # (and disk-caches) only once.
+    # own (d,h) maps; the brine resource and the network temperatures may also
+    # differ per milestone. Deduped on (TSA identity, resource, temperatures) so
+    # 'joint' mode with constant inputs evaluates (and disk-caches) only once.
     maps_by_p, _seen = {}, {}
     for p_ in years:
         tsa_p = model.tsa_by_period[p_]
-        if id(tsa_p) not in _seen:
+        sup_p, ret_p = network_temperatures(demand, p_)
+        res_p = resource_by_p[p_]
+        key = (id(tsa_p), tuple(sorted((k, float(v)) for k, v in res_p.items())),
+               sup_p.tobytes(), ret_p.tobytes())
+        if key not in _seen:
             d2r = tsa_p["day_to_rep"]
             rep_amb = _rep_profile(demand["ambient_temp"].values, d2r, n_rep)
-            rep_sup = _rep_profile(demand["supply_temp"].values, d2r, n_rep)
-            rep_ret = _rep_profile(demand["return_temp"].values, d2r, n_rep)
-            _seen[id(tsa_p)] = build_revorc_maps(rep_amb, rep_sup, rep_ret, resource, cfg)
-        maps_by_p[p_] = _seen[id(tsa_p)]
+            rep_sup = _rep_profile(sup_p, d2r, n_rep)
+            rep_ret = _rep_profile(ret_p, d2r, n_rep)
+            _seen[key] = build_revorc_maps(rep_amb, rep_sup, rep_ret, res_p, cfg)
+        maps_by_p[p_] = _seen[key]
     q_in_p  = {p_: maps_by_p[p_]["orc_q_in_MW"]  for p_ in years}
     p_net_p = {p_: maps_by_p[p_]["orc_p_net_MW"] for p_ in years}
 
@@ -2040,12 +2063,11 @@ def _compute_mode_stats(model):
     # NB: per-year demand is selected inside the year loop below; this is only a
     # fallback for cases with no corrected_demand_<year> column.
     demand_8760 = model.demand_data['heat_demand'].values
-    supply_8760 = (model.demand_data['supply_temp'].values
-                   if 'supply_temp' in model.demand_data else np.full(8760, np.nan))
-
     records = []
     for year in INVESTMENT_YEARS:
         demand_8760 = _demand_for(model, year)
+        supply_8760 = (network_temperatures(model.demand_data, year)[0]
+                       if 'supply_temp' in model.demand_data else np.full(8760, np.nan))
         du, ci_arr, ti = _reconstruct_mode_8760(model, year)
         d2r = model.tsa_by_period[year]['day_to_rep']
         geo_8760  = np.array([
@@ -2411,9 +2433,9 @@ def _run():
     # left as fitted at 55/80 C; only the dispatch-side temperatures move).
     _shift = float(os.environ.get('NET_TEMP_SHIFT_K', 0) or 0)
     if _shift:
-        for _c in ('supply_temp', 'return_temp', 'supply_temp_fixed', 'return_temp_fixed'):
-            if _c in demand.columns:
-                demand[_c] = demand[_c] - _shift
+        for _c in [c for c in demand.columns
+                   if c.startswith('supply_temp') or c.startswith('return_temp')]:
+            demand[_c] = demand[_c] - _shift
         logger.warning(f"NET_TEMP_SHIFT_K={_shift:g}: supply now "
                        f"{demand['supply_temp'].min():.0f}-{demand['supply_temp'].max():.0f} C, return "
                        f"{demand['return_temp'].min():.0f}-{demand['return_temp'].max():.0f} C")
@@ -2522,15 +2544,28 @@ def _run():
             f"ELEC_MULT={ELEC_MULT:g}: buy and sell electricity prices scaled "
             f"({len(_cols)} columns); hourly shape and sell/buy ratio preserved")
 
-    resource = extra['geo_resource']
+    # Brine resource per investment milestone (year-headed columns in the
+    # 'Geothermal Resource' sheet override the 'value' column; absent → constant).
+    resource_by_p = extra.get('geo_resource_by_period') or {
+        y: dict(extra['geo_resource']) for y in INVESTMENT_YEARS}
     if T_INJECT_OVERRIDE:
-        resource['T_inject_min'] = float(T_INJECT_OVERRIDE)
-        logger.info(f"T_inject_min OVERRIDE → {resource['T_inject_min']:.0f} °C (sensitivity)")
-    design   = derive_saphea_capacities(resource)
+        for _r in resource_by_p.values():
+            _r['T_inject_min'] = float(T_INJECT_OVERRIDE)
+        logger.info(f"T_inject_min OVERRIDE → {float(T_INJECT_OVERRIDE):.0f} °C (sensitivity, all periods)")
+    resource    = resource_by_p[INVESTMENT_YEARS[0]]          # base period
+    design_by_p = {y: derive_saphea_capacities(r) for y, r in resource_by_p.items()}
+    design      = design_by_p[INVESTMENT_YEARS[0]]
+    # Plant ratings = the maximum over milestones (the hourly per-period
+    # ceilings in _build_saphea_coupling bind the dispatch in each year).
+    _q_geo_rating  = max(d_['Q_geo_du']   for d_ in design_by_p.values())
+    _q_hthp_rating = max(d_['Q_hthp_max'] for d_ in design_by_p.values())
+    if len({round(d_['Q_geo_du'], 3) for d_ in design_by_p.values()}) > 1:
+        logger.info("  Geothermal resource varies by milestone: DU ceiling "
+                    + ", ".join(f"{y}: {d_['Q_geo_du']:.2f} MW" for y, d_ in design_by_p.items()))
     for tech, key, val in [
-        (GEO_TECH,  'max_output_MW',          design['Q_geo_du']),
-        (GEO_TECH,  'installed_capacity_MW',  design['Q_geo_du']),
-        (HTHP_TECH, 'max_output_MW',          design['Q_hthp_max']),
+        (GEO_TECH,  'max_output_MW',          _q_geo_rating),
+        (GEO_TECH,  'installed_capacity_MW',  _q_geo_rating),
+        (HTHP_TECH, 'max_output_MW',          _q_hthp_rating),
     ]:
         old = techs[tech].get(key)
         if old is not None and abs(float(old) - val) > 0.05:
@@ -2711,9 +2746,9 @@ def _run():
         logger.info("Reinjection bounded by geothermal generation "
                     f"({len(_m.PERIODS)*len(_m.REP_DAYS)*24} constraints)")
 
-    _build_saphea_coupling(model, demand, resource)
+    _build_saphea_coupling(model, demand, resource_by_p)
     if revorc_cfg:
-        _build_revorc(model, demand, resource, revorc_cfg)
+        _build_revorc(model, demand, resource_by_p, revorc_cfg)
 
     # FORCE_CI_ABOVE=<MW>: fix y_ci=1 in every slot whose demand exceeds the
     # threshold. Diagnostic: separates "the model cannot see the value of HP

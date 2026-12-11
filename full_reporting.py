@@ -35,14 +35,14 @@ class _As4D:
 
 
 class _EffAs4D:
-    """RD efficiency is (tech, period, d, h); full is (tech, hour) — period dropped."""
+    """RD efficiency is (tech, period, d, h); full is (tech, period, hour)."""
 
     def __init__(self, comp):
         self._c = comp
 
     def __getitem__(self, key):
-        t, _p, d, h = key
-        return float(pyo.value(self._c[t, d * 24 + h]))
+        t, p, d, h = key
+        return float(pyo.value(self._c[t, p, d * 24 + h]))
 
 
 class _Const:
@@ -158,13 +158,12 @@ class FullAsRD:
         self.tsa = self.tsa_by_period[min(self.investment_years)]
 
         if hasattr(full_model, "_revorc"):
-            q_in = full_model._revorc["q_in"]
+            q_in = full_model._revorc["q_in"]      # {period: {hour: MW}}
             p_net = full_model._revorc["p_net"]
-            maps = {
-                "orc_q_in_MW": {(h // 24, h % 24): v for h, v in q_in.items()},
-                "orc_p_net_MW": {(h // 24, h % 24): v for h, v in p_net.items()},
-            }
             self._revorc = {
-                "maps_by_p": {p: maps for p in self.investment_years},
+                "maps_by_p": {
+                    p: {"orc_q_in_MW": {(h // 24, h % 24): v for h, v in q_in[p].items()},
+                        "orc_p_net_MW": {(h // 24, h % 24): v for h, v in p_net[p].items()}}
+                    for p in self.investment_years},
                 "cfg": full_model._revorc["cfg"],
             }

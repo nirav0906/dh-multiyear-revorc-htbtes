@@ -127,6 +127,24 @@ def _build_year_structures(
 #  FULL MODEL  (8760 real hours)
 # ─────────────────────────────────────────────────────────────────────────────
 
+
+def _per_period_series(values, periods, n):
+    """Hourly network temperatures per milestone, as ``{period: list of n floats}``.
+
+    ``values`` is either one array (the same series for every milestone) or a dict
+    ``{period: array}`` with one series per milestone (see
+    ``data_loader.network_temperatures``). Both forms give the same result type, so the
+    constraint rules below always index ``[p][t]``.
+    """
+    if isinstance(values, dict):
+        out = {}
+        for p in periods:
+            arr = values[p] if p in values else values[min(values, key=lambda k: abs(k - p))]
+            out[p] = [float(v) for v in arr][:n]
+        return out
+    arr = [float(v) for v in values][:n]
+    return {p: arr for p in periods}
+
 def add_btes_to_model(
     m: pyo.ConcreteModel,
     investment_years: List[int],
@@ -301,8 +319,8 @@ def add_btes_to_model(
         # Continuous discharge flow with the flow eliminated analytically (same as the RD rule):
         # Q <= s_j*(T_wall - T_sup) + c_j*dT_net per concave-hull segment, Q <= C_max*dT_net,
         # one on/off binary per hour, T_wall = T - k_wall*Q.
-        T_sup_arr = [float(v) for v in T_sup][:T]
-        T_ret_arr = [float(v) for v in T_ret][:T]
+        T_sup_arr = _per_period_series(T_sup, periods, T)
+        T_ret_arr = _per_period_series(T_ret, periods, T)
         years_of = {p: [y for y in btes_years if year_to_period[y] == p] for p in periods}
         dis_pt = [(p, t) for p in periods if active[p] and years_of[p]
                   for t in range(T) if t <= _DIS_END1 or t >= _DIS_START2]
@@ -333,25 +351,25 @@ def add_btes_to_model(
         m.BTES_DIS_PYTJ = pyo.Set(initialize=pytj, dimen=4, ordered=True)
 
         def btes_cont_seg_rule(m, p, y, t, j):
-            dT = T_sup_arr[t] - T_ret_arr[t]
+            dT = T_sup_arr[p][t] - T_ret_arr[p][t]
             if dT <= 0.0:
                 return m.btes_Qdis[p, t] <= 0.0
             s_j, c_j = segs[j]
-            M_j = s_j * max(T_sup_arr[t] - T_floor_p[p], 0.0) + 1.0
+            M_j = s_j * max(T_sup_arr[p][t] - T_floor_p[p], 0.0) + 1.0
             return (m.btes_Qdis[p, t] * (1.0 + s_j * k_wall)
-                    <= s_j * (m.btes_T[y, t] - T_sup_arr[t]) + c_j * dT + M_j * (1 - m.btes_dir[p, t]))
+                    <= s_j * (m.btes_T[y, t] - T_sup_arr[p][t]) + c_j * dT + M_j * (1 - m.btes_dir[p, t]))
         m.btes_cont_seg = pyo.Constraint(m.BTES_DIS_PYTJ, rule=btes_cont_seg_rule)
 
         def btes_cont_ceiling_rule(m, p, t):
-            dT = max(T_sup_arr[t] - T_ret_arr[t], 0.0)
+            dT = max(T_sup_arr[p][t] - T_ret_arr[p][t], 0.0)
             return m.btes_Qdis[p, t] <= min(C_max * dT, qdis_hard[p]) * m.btes_dir[p, t]
         m.btes_cont_ceiling = pyo.Constraint(m.BTES_DIS_PT, rule=btes_cont_ceiling_rule)
         logger.info(f"BTES continuous-flow rule ON (full): hull {[(round(a,3), round(b,1)) for a,b in hull]}, segments {[(round(a,0), round(b,1)) for a,b in segs]}, "
                     f"C_max {C_max:.1f} kW/K, k_wall {k_wall:.2e} K/kW, {len(pytj)} rows, {len(dis_pt)} on/off binaries")
     elif temp_rule:
         UA = float(UA_dis)
-        T_sup_arr = [float(v) for v in T_sup][:T]
-        T_ret_arr = [float(v) for v in T_ret][:T]
+        T_sup_arr = _per_period_series(T_sup, periods, T)
+        T_ret_arr = _per_period_series(T_ret, periods, T)
         years_of = {p: [y for y in btes_years if year_to_period[y] == p] for p in periods}
         dis_pt = [(p, t) for p in periods if active[p] and years_of[p]
                   for t in range(T) if t <= _DIS_END1 or t >= _DIS_START2]
@@ -375,8 +393,8 @@ def add_btes_to_model(
             return m.btes_T[y, t] - k_wall * m.btes_Qdis[p, t]
 
         def btes_dir_gate_rule(m, p, y, t):           # (1) store hotter than supply
-            M_s = T_sup_arr[t] - T_floor + k_wall * qdis_hard[p] + 1.0
-            return _Twall(m, p, y, t) >= T_sup_arr[t] - M_s * (1 - m.btes_dir[p, t])
+            M_s = T_sup_arr[p][t] - T_floor + k_wall * qdis_hard[p] + 1.0
+            return _Twall(m, p, y, t) >= T_sup_arr[p][t] - M_s * (1 - m.btes_dir[p, t])
         m.btes_dir_gate = pyo.Constraint(m.BTES_DIS_PYT, rule=btes_dir_gate_rule)
 
         if K:
@@ -390,20 +408,20 @@ def add_btes_to_model(
 
             def btes_lvl_gate_rule(m, p, y, t, k):
                 r = lv[k]["C"] / lv[k]["UA"]
-                need = T_ret_arr[t] + r * (T_sup_arr[t] - T_ret_arr[t])
+                need = T_ret_arr[p][t] + r * (T_sup_arr[p][t] - T_ret_arr[p][t])
                 M_k = need - T_floor + k_wall * qdis_hard[p] + 1.0
                 return _Twall(m, p, y, t) >= need - M_k * (1 - m.btes_lvl[p, t, k])
             m.btes_lvl_gate = pyo.Constraint(m.BTES_DIS_PYTK, rule=btes_lvl_gate_rule)
 
             def btes_lvl_ua_rule(m, p, y, t, k):
                 UA_k = lv[k]["UA"]
-                M_q = qdis_hard[p] * (1.0 + UA_k * k_wall) + UA_k * (T_ret_arr[t] - T_floor) + 1.0
-                return (m.btes_Qdis[p, t] <= UA_k * (_Twall(m, p, y, t) - T_ret_arr[t])
+                M_q = qdis_hard[p] * (1.0 + UA_k * k_wall) + UA_k * (T_ret_arr[p][t] - T_floor) + 1.0
+                return (m.btes_Qdis[p, t] <= UA_k * (_Twall(m, p, y, t) - T_ret_arr[p][t])
                         + M_q * (1 - m.btes_lvl[p, t, k]))
             m.btes_lvl_ua = pyo.Constraint(m.BTES_DIS_PYTK, rule=btes_lvl_ua_rule)
 
             def btes_lvl_outlet_rule(m, p, t, k):      # outlet must reach supply at flow k
-                C_k = lv[k]["C"]; dT = max(T_sup_arr[t] - T_ret_arr[t], 0.0)
+                C_k = lv[k]["C"]; dT = max(T_sup_arr[p][t] - T_ret_arr[p][t], 0.0)
                 return m.btes_Qdis[p, t] >= C_k * dT - C_k * dT * (1 - m.btes_lvl[p, t, k])
             m.btes_lvl_outlet = pyo.Constraint(m.BTES_DIS_PTK, rule=btes_lvl_outlet_rule)
 
@@ -413,13 +431,13 @@ def add_btes_to_model(
         m.btes_dir_cap = pyo.Constraint(m.BTES_DIS_PT, rule=btes_dir_cap_rule)
 
         def btes_dis_ua_rule(m, p, y, t):             # (2) power fades with store temperature
-            M_base = qdis_hard[p] * (1.0 + UA * k_wall) + UA * (T_ret_arr[t] - T_floor) + 1.0
-            return (m.btes_Qdis[p, t] <= UA * (_Twall(m, p, y, t) - T_ret_arr[t])
+            M_base = qdis_hard[p] * (1.0 + UA * k_wall) + UA * (T_ret_arr[p][t] - T_floor) + 1.0
+            return (m.btes_Qdis[p, t] <= UA * (_Twall(m, p, y, t) - T_ret_arr[p][t])
                     + M_base * (1 - m.btes_dir[p, t]))
         m.btes_dis_ua = pyo.Constraint(m.BTES_DIS_PYT, rule=btes_dis_ua_rule)
         logger.info(f"BTES temperature rule ON: UA_dis {UA:.2f} kW/K (cap ref {_ua_ref:.1f}), k_wall {k_wall:.2e} K/kW, "
-                    f"hourly T_sup {min(T_sup_arr):.0f}-{max(T_sup_arr):.0f} C, T_ret "
-                    f"{min(T_ret_arr):.0f}-{max(T_ret_arr):.0f} C; {len(dis_pt)} gate binaries"
+                    f"hourly T_sup {min(map(min, T_sup_arr.values())):.0f}-{max(map(max, T_sup_arr.values())):.0f} C, T_ret "
+                    f"{min(map(min, T_ret_arr.values())):.0f}-{max(map(max, T_ret_arr.values())):.0f} C; {len(dis_pt)} gate binaries"
                     + (f"; flow levels {[l['m'] for l in lv]} kg/s/bh, {len(dis_pt)*len(K)} level binaries" if K else ""))
     else:
         logger.info("BTES temperature rule OFF: fixed Tmin floor + warm-up binaries")
@@ -660,10 +678,10 @@ def add_btes_to_rd_model(
         #     Q <= s_j * x + c_j (each hull segment),  Q <= C_max * dT_net,
         # with T_wall = T_mean - k_wall*Q. A store colder than the supply gets Q <= 0 automatically.
         # ------------------------------------------------------------------
-        Ts = [float(v) for v in T_sup]; Tr = [float(v) for v in T_ret]
+        Ts = _per_period_series(T_sup, periods, 8760); Tr = _per_period_series(T_ret, periods, 8760)
         years_of = {p: [y for y in btes_years if year_to_period[y] == p] for p in periods}
-        Ts_rd = {rd: [sum(Ts[d*24+h] for d in days)/len(days) for h in range(24)] for rd, days in rep_to_days.items()}
-        Tr_rd = {rd: [sum(Tr[d*24+h] for d in days)/len(days) for h in range(24)] for rd, days in rep_to_days.items()}
+        Ts_rd = {p: {rd: [sum(Ts[p][d*24+h] for d in days)/len(days) for h in range(24)] for rd, days in rep_to_days.items()} for p in periods}
+        Tr_rd = {p: {rd: [sum(Tr[p][d*24+h] for d in days)/len(days) for h in range(24)] for rd, days in rep_to_days.items()} for p in periods}
         pts = sorted(((float(v["C_kW_per_K"]) / float(v["UA_kW_per_K"]) - 1.0, float(v["C_kW_per_K"]))
                       for v in arx["UA_dis_levels"].values()), key=lambda t: t[0])   # (r-1, C) per flow point
         pts = [(0.0, 0.0)] + pts
@@ -699,17 +717,17 @@ def add_btes_to_rd_model(
             return pyo.quicksum(m.btes_T[y, d] for d in days) / len(days)
 
         def btes_cont_seg_rule(m, p, y, rd, h, j):
-            dT = Ts_rd[rd][h] - Tr_rd[rd][h]
+            dT = Ts_rd[p][rd][h] - Tr_rd[p][rd][h]
             if dT <= 0.0:
                 return m.btes_Qdis[p, rd, h] <= 0.0
             s_j, c_j = segs[j]                                      # slope in kW/K, intercept in kW per K of lift
-            M_j = s_j * max(Ts_rd[rd][h] - T_floor_p[p], 0.0) + 1.0  # covers the most negative excess when off
+            M_j = s_j * max(Ts_rd[p][rd][h] - T_floor_p[p], 0.0) + 1.0  # covers the most negative excess when off
             return (m.btes_Qdis[p, rd, h] * (1.0 + s_j * k_wall)
-                    <= s_j * (_Tmean_c(m, y, rd) - Ts_rd[rd][h]) + c_j * dT + M_j * (1 - m.btes_dir[p, rd, h]))
+                    <= s_j * (_Tmean_c(m, y, rd) - Ts_rd[p][rd][h]) + c_j * dT + M_j * (1 - m.btes_dir[p, rd, h]))
         m.btes_cont_seg = pyo.Constraint(m.BTES_DIS_PYRHJ, rule=btes_cont_seg_rule)
 
         def btes_cont_ceiling_rule(m, p, rd, h):                    # pump ceiling, outlet at supply; zero when off
-            dT = max(Ts_rd[rd][h] - Tr_rd[rd][h], 0.0)
+            dT = max(Ts_rd[p][rd][h] - Tr_rd[p][rd][h], 0.0)
             return m.btes_Qdis[p, rd, h] <= min(C_max * dT, qdis_hard[p]) * m.btes_dir[p, rd, h]
         m.btes_cont_ceiling = pyo.Constraint(m.BTES_DIS_PRH, rule=btes_cont_ceiling_rule)
         logger.info(f"BTES continuous-flow rule ON (RD): hull points (r-1, C kW/K) {[(round(a,3), round(b,1)) for a,b in hull]}, "
@@ -717,18 +735,18 @@ def add_btes_to_rd_model(
                     f"ceiling C_max {C_max:.1f} kW/K, k_wall {k_wall:.2e} K/kW, {len(pyrhj)} linear rows, {len(prh)} on/off binaries, no level binaries")
     elif temp_rule:
         UA = float(UA_dis)
-        Ts = [float(v) for v in T_sup]; Tr = [float(v) for v in T_ret]
+        Ts = _per_period_series(T_sup, periods, 8760); Tr = _per_period_series(T_ret, periods, 8760)
         years_of = {p: [y for y in btes_years if year_to_period[y] == p] for p in periods}
         # cluster-mean hourly network temperatures per rep day
-        Ts_rd = {rd: [sum(Ts[d*24+h] for d in days)/len(days) for h in range(24)]
-                 for rd, days in rep_to_days.items()}
-        Tr_rd = {rd: [sum(Tr[d*24+h] for d in days)/len(days) for h in range(24)]
-                 for rd, days in rep_to_days.items()}
+        Ts_rd = {p: {rd: [sum(Ts[p][d*24+h] for d in days)/len(days) for h in range(24)]
+                 for rd, days in rep_to_days.items()} for p in periods}
+        Tr_rd = {p: {rd: [sum(Tr[p][d*24+h] for d in days)/len(days) for h in range(24)]
+                 for rd, days in rep_to_days.items()} for p in periods}
         prh = [(p, rd, h) for p in periods if active[p] and years_of[p]
                for rd in discharge_rep_days for h in range(24)]
         m.BTES_DIS_PRH = pyo.Set(initialize=prh, dimen=3, ordered=True)
         m.btes_dir = pyo.Var(m.BTES_DIS_PRH, domain=pyo.Binary)
-        M_sup = max(Ts) - T_g + 1.0
+        M_sup = max(map(max, Ts.values())) - T_g + 1.0
         pyrh = [(p, y, rd, h) for (p, rd, h) in prh for y in years_of[p]]
         m.BTES_DIS_PYRH = pyo.Set(initialize=pyrh, dimen=4, ordered=True)
 
@@ -757,13 +775,13 @@ def add_btes_to_rd_model(
                         m.btes_T[y, d].setlb(_tlb)
             logger.warning(f"BTES_TIGHT_M: state lower bound {_tlb} C after the warm-up period; big-M floors {T_floor_p}")
 
-        def _need_base(rd, h):                         # wall needed for the outlet to reach supply at the fixed flow
+        def _need_base(p, rd, h):                         # wall needed for the outlet to reach supply at the fixed flow
             if _C_fixed is None:
-                return Ts_rd[rd][h]
-            return Tr_rd[rd][h] + (_C_fixed / UA) * (Ts_rd[rd][h] - Tr_rd[rd][h])
+                return Ts_rd[p][rd][h]
+            return Tr_rd[p][rd][h] + (_C_fixed / UA) * (Ts_rd[p][rd][h] - Tr_rd[p][rd][h])
 
         def btes_dir_gate_rule(m, p, y, rd, h):        # (1) store hotter than supply
-            need = _need_base(rd, h)
+            need = _need_base(p, rd, h)
             M_s = need - T_floor_p[p] + k_wall * qdis_hard[p] + 1.0
             return _Twall(m, p, y, rd, h) >= need - M_s * (1 - m.btes_dir[p, rd, h])
         m.btes_dir_gate = pyo.Constraint(m.BTES_DIS_PYRH, rule=btes_dir_gate_rule)
@@ -787,7 +805,8 @@ def add_btes_to_rd_model(
         max_cap = hard_max
         cap_k = {(p, k): qdis_cap[p] * lv[k]["UA"] / _ua_ref for p in periods for k in K}
         cap_base = {p: qdis_cap[p] * UA / _ua_ref for p in periods}
-        Tr_max = max(Tr); Ts_max = max(Ts); dTsr_max = max(a - b for a, b in zip(Ts, Tr))
+        Tr_max = max(map(max, Tr.values())); Ts_max = max(map(max, Ts.values()))
+        dTsr_max = max(a - b for p in periods for a, b in zip(Ts[p], Tr[p]))
         if use_levels:
             m.BTES_DIS_PRHK = pyo.Set(initialize=[(p, rd, h, k) for (p, rd, h) in prh for k in K],
                                       dimen=4, ordered=True)
@@ -808,8 +827,8 @@ def add_btes_to_rd_model(
             if _prune:
                 for (p, rd, h, k) in m.BTES_DIS_PRHK:
                     r = lv[k]["C"] / lv[k]["UA"]
-                    need = Tr_rd[rd][h] + r * (Ts_rd[rd][h] - Tr_rd[rd][h])
-                    qmin = lv[k]["C"] * max(Ts_rd[rd][h] - Tr_rd[rd][h], 0.0)
+                    need = Tr_rd[p][rd][h] + r * (Ts_rd[p][rd][h] - Tr_rd[p][rd][h])
+                    qmin = lv[k]["C"] * max(Ts_rd[p][rd][h] - Tr_rd[p][rd][h], 0.0)
                     if need > Tmax or qmin > cap_k[p, k]:
                         m.btes_lvl[p, rd, h, k].fix(0); _dead.add((p, rd, h, k))
                 logger.warning(f"BTES_PRUNE: fixed {len(_dead)} of {len(m.BTES_DIS_PRHK)} level binaries to 0 (never admissible)")
@@ -818,7 +837,7 @@ def add_btes_to_rd_model(
                 if (p, rd, h, k) in _dead:
                     return pyo.Constraint.Skip
                 r = lv[k]["C"] / lv[k]["UA"]
-                need = Tr_rd[rd][h] + r * (Ts_rd[rd][h] - Tr_rd[rd][h])
+                need = Tr_rd[p][rd][h] + r * (Ts_rd[p][rd][h] - Tr_rd[p][rd][h])
                 M_k = need - T_floor_p[p] + k_wall * qdis_hard[p] + 1.0
                 return _Twall(m, p, y, rd, h) >= need - M_k * (1 - m.btes_lvl[p, rd, h, k])
             m.btes_lvl_gate = pyo.Constraint(m.BTES_DIS_PYRHK, rule=btes_lvl_gate_rule)
@@ -827,8 +846,8 @@ def add_btes_to_rd_model(
                 if (p, rd, h, k) in _dead:
                     return pyo.Constraint.Skip
                 UA_k = lv[k]["UA"]
-                M_q = qdis_hard[p] * (1.0 + UA_k * k_wall) + UA_k * (Tr_rd[rd][h] - T_floor_p[p]) + 1.0
-                return (m.btes_Qdis[p, rd, h] <= UA_k * (_Twall(m, p, y, rd, h) - Tr_rd[rd][h])
+                M_q = qdis_hard[p] * (1.0 + UA_k * k_wall) + UA_k * (Tr_rd[p][rd][h] - T_floor_p[p]) + 1.0
+                return (m.btes_Qdis[p, rd, h] <= UA_k * (_Twall(m, p, y, rd, h) - Tr_rd[p][rd][h])
                         + M_q * (1 - m.btes_lvl[p, rd, h, k]))
             m.btes_lvl_ua = pyo.Constraint(m.BTES_DIS_PYRHK, rule=btes_lvl_ua_rule)
 
@@ -836,7 +855,7 @@ def add_btes_to_rd_model(
                 if (p, rd, h, k) in _dead:
                     return pyo.Constraint.Skip
                 C_k = lv[k]["C"]
-                dT = max(Ts_rd[rd][h] - Tr_rd[rd][h], 0.0)
+                dT = max(Ts_rd[p][rd][h] - Tr_rd[p][rd][h], 0.0)
                 return (m.btes_Qdis[p, rd, h] >= C_k * dT
                         - C_k * dT * (1 - m.btes_lvl[p, rd, h, k]))
             m.btes_lvl_outlet = pyo.Constraint(m.BTES_DIS_PRHK, rule=btes_lvl_outlet_rule)
@@ -871,8 +890,8 @@ def add_btes_to_rd_model(
         m.btes_dir_cap = pyo.Constraint(m.BTES_DIS_PRH, rule=btes_dir_cap_rule)
 
         def btes_dis_ua_rule(m, p, y, rd, h):          # (2) power fades with store temperature
-            M_base = qdis_hard[p] * (1.0 + UA * k_wall) + UA * (Tr_rd[rd][h] - T_floor_p[p]) + 1.0
-            return (m.btes_Qdis[p, rd, h] <= UA * (_Twall(m, p, y, rd, h) - Tr_rd[rd][h])
+            M_base = qdis_hard[p] * (1.0 + UA * k_wall) + UA * (Tr_rd[p][rd][h] - T_floor_p[p]) + 1.0
+            return (m.btes_Qdis[p, rd, h] <= UA * (_Twall(m, p, y, rd, h) - Tr_rd[p][rd][h])
                     + M_base * (1 - m.btes_dir[p, rd, h]))
         m.btes_dis_ua = pyo.Constraint(m.BTES_DIS_PYRH, rule=btes_dis_ua_rule)
         logger.info(f"BTES temperature rule ON (RD): UA_dis {UA:.2f} kW/K (cap ref {_ua_ref:.1f}), "

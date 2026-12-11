@@ -182,6 +182,16 @@ the electricity emission factor is.
 `p_brine_bar`. The geothermal and HTHP capacities and the HTHP COP are derived from these, not
 typed in.
 
+*Per-milestone values.* The sheet may carry one extra column per milestone year, headed
+with the year (`2025`, `2030`, …, the same years as the `extra` sheet). A cell in such a
+column overrides the `value` column for that parameter in that milestone; an empty cell or a
+missing year column keeps `value`. This is how a reservoir model hands over a declining
+production temperature or brine flow: fill the `T_prod` row of each year column. Every
+derived quantity (direct-use ceiling, mode coupling ratios, HTHP COP, revORC surrogate maps)
+is then evaluated per milestone. The plant ratings written into the technology dict are the
+largest design values over the horizon; the hourly ceilings of each milestone bind the
+dispatch in that year. `T_INJECT_MIN` applies to every milestone.
+
 **Sheet `HTHP CAPEX Curve`** — size-dependent specific cost of the HTHP (`size_MW`,
 `specific_cost_EUR_per_MW`).
 
@@ -208,6 +218,7 @@ typed in.
 | `electricity_price_<year>` | purchase price EUR/MWh (hourly) |
 | `sell_electricity_price_<year>` | selling price EUR/MWh (hourly) |
 | `supply_temp`, `return_temp` | network supply / return temperature °C |
+| `supply_temp_<year>`, `return_temp_<year>` | optional; network temperatures of one milestone year (a lowered network in 2040, say). A milestone without its own column uses `supply_temp` / `return_temp` |
 | `supply_temp_fixed`, `return_temp_fixed` | design values, constant |
 | `ambient_temp` | ambient temperature °C (required by the revORC ORC mode) |
 
@@ -244,7 +255,7 @@ Case and solver settings:
 |---|---|---|
 | `SCENARIO` | `S3` (rd) / `S1` (full) | see section 4 |
 | `TECH_DATA`, `DH_DATA` | `Munich_tech_data.xlsx`, `Munich_DH_data.xlsx` | workbooks in `data/`; set `DH_DATA=example_DH_data.xlsx` unless you have the Munich data |
-| `NET_TEMP_SHIFT_K` | 0 | shift measured supply and return temperatures down by this many K |
+| `NET_TEMP_SHIFT_K` | 0 | shift all supply and return temperature columns (including per-year ones) down by this many K |
 | `SOLVER` | `appsi_highs` | Pyomo solver name: `appsi_highs` (HiGHS) or `gurobi`; see section 2 |
 | `GRB_THREADS` | 40 | solver threads (Gurobi only) |
 | `GRB_MIP_GAP` (rd) / `MIPGAP` (full) | 0.005 / 0.0025 | relative MIP gap |
@@ -402,7 +413,10 @@ contain the storage state and daily storage energy of the simulation.
 3. The geothermal plant logic (modes, resource-derived capacities) is Munich-specific and is
    driven by the `Geothermal Resource` sheet. For a system without geothermal supply, set the
    geothermal row's capacity caps to 0 and remove the geothermal and HTHP rows; the mode
-   constraints are then inactive.
+   constraints are then inactive. A resource that changes over the horizon (production
+   temperature, brine flow) goes into the year columns of that sheet; a network whose
+   temperatures change between milestones into `supply_temp_<year>` / `return_temp_<year>`
+   columns of the hourly workbook (section 5). `run_rh.py` reads only the base values.
 4. For an HT-BTES of your own: run `gen/make_btes_design.py` with your ground properties (the
    constants at the top of the file), network temperatures and field sizes, then
    `gen/build_model_library.py` with a new `--out-suffix`, and select it with
