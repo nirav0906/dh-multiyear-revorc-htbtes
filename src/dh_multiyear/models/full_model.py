@@ -15,6 +15,7 @@ from loguru import logger
 from pathlib import Path
 
 from dh_multiyear.utils.solver import get_solver_name, is_gurobi, translate_options
+from dh_multiyear.data_loader import network_temperatures
 from dh_multiyear.utils.economic_calculations import (
     planning_horizon_end_year,
     linear_salvage_fraction_of_capex,
@@ -63,7 +64,8 @@ class DistrictHeatingModelFull:
         self.storage = storage
         self.prices = prices
         self.hp_params = hp_params or {}
-        # Optional per-hour efficiency/COP override per tech: {tech_name: array(T)}.
+        # Optional per-hour efficiency/COP override per tech: {tech_name: array(T)}
+        # for every milestone, or {tech_name: {period: array(T)}} per milestone.
         # Used to inject a dynamic (e.g. SAPHEA temperature-dependent) HTHP COP so the
         # precomputed electricity-cost coefficients reflect it.
         self.efficiency_profiles = efficiency_profiles or {}
@@ -303,14 +305,21 @@ class DistrictHeatingModelFull:
                     eff_dict[(t_name, t_idx)] = techs[t_name]["efficiency_th"]
                     rf_dict[(t_name, t_idx)] = 1.0
 
-        # Per-hour efficiency/COP overrides (e.g. SAPHEA temperature-dependent HTHP COP).
-        # Applied before the variable-cost coefficients are precomputed so the electricity
-        # cost (elec_price / COP) reflects the dynamic profile.
+        # Efficiency per (tech, period, hour): the hourly values above for every milestone,
+        # then the per-hour efficiency/COP overrides (e.g. SAPHEA temperature-dependent
+        # HTHP COP), given once for all milestones or per milestone. Applied before the
+        # variable-cost coefficients are precomputed so the electricity cost
+        # (elec_price / COP) reflects the dynamic profile of each milestone.
+        eff_dict = {(_t, _p, _h): eff_dict[(_t, _h)]
+                    for _t in tech_names for _p in self.investment_years for _h in range(T)}
         for _t, _prof in self.efficiency_profiles.items():
-            if _t in tech_names:
+            if _t not in tech_names:
+                continue
+            for _p in self.investment_years:
+                _arr = _prof[_p] if isinstance(_prof, dict) else _prof
                 for _h in range(T):
-                    eff_dict[(_t, _h)] = float(_prof[_h])
-        m.efficiency = pyo.Param(m.TECH, m.HOURS, initialize=eff_dict, mutable=True)
+                    eff_dict[(_t, _p, _h)] = float(_arr[_h])
+        m.efficiency = pyo.Param(m.TECH, m.PERIODS, m.HOURS, initialize=eff_dict, mutable=True)
         m.restriction_factor = pyo.Param(m.TECH, m.HOURS, initialize=rf_dict)
 
         # Plain Python dicts for UC time parameters — safe to use inside Pyomo rules
@@ -447,9 +456,9 @@ class DistrictHeatingModelFull:
                 T=T,
                 period_params=self._btes_period_params,
                 arx=self._btes_arx,
-                T_sup=(self.demand_data["supply_temp"].values[:T]
+                T_sup=({p_: network_temperatures(self.demand_data, p_)[0] for p_ in self.investment_years}
                        if "supply_temp" in self.demand_data.columns else None),
-                T_ret=(self.demand_data["return_temp"].values[:T]
+                T_ret=({p_: network_temperatures(self.demand_data, p_)[1] for p_ in self.investment_years}
                        if "return_temp" in self.demand_data.columns else None),
             )
             logger.info("BTES constraints added (Option-B, per-period investment).")
@@ -536,7 +545,7 @@ class DistrictHeatingModelFull:
                 _cp      = float(carbon_prices[_period])
                 _eff_el  = float(techs[_tech]["efficiency_el"])
                 for _h in range(T):
-                    _eff = float(eff_dict[(_tech, _h)])
+                    _eff = float(eff_dict[(_tech, _period, _h)])
                     if _carrier == "electricity" or _carrier == "ambient heat" or _carrier.startswith("waste heat"):
                         _fuel_c = _elec_arr[_h] / _eff
                     else:
@@ -1035,7 +1044,7 @@ class DistrictHeatingModelFull:
                     gen_val = float(pyo.value(m.gen[tech, p, h]))
                     if gen_val < 1e-9:
                         continue
-                    eff = float(pyo.value(m.efficiency[tech, h]))
+                    eff = float(pyo.value(m.efficiency[tech, p, h]))
                     if carrier in ("electricity", "ambient heat") or carrier.startswith("waste heat"):
                         p_fuel = float(pyo.value(m.electricity_price[p, h]))
                     else:

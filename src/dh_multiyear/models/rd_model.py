@@ -34,6 +34,7 @@ from dh_multiyear.models.btes_params import (period_params_for_build, load_arx_p
 from dh_multiyear.models.btes_constraints import (add_btes_to_rd_model,
                                      add_btes_designs_to_rd_model)
 from dh_multiyear.utils.solver import get_solver_name, is_gurobi, translate_options
+from dh_multiyear.data_loader import network_temperatures
 from dh_multiyear.utils.economic_calculations import (
     planning_horizon_end_year,
     linear_salvage_fraction_of_capex,
@@ -747,9 +748,9 @@ class DistrictHeatingModel:
                 day_to_rep=day_to_rep,
                 period_params=self._btes_period_params,
                 arx=self._btes_arx,
-                T_sup=(self.demand_data["supply_temp"].values[:8760]
+                T_sup=({p_: network_temperatures(self.demand_data, p_)[0] for p_ in self.investment_years}
                        if "supply_temp" in self.demand_data.columns else None),
-                T_ret=(self.demand_data["return_temp"].values[:8760]
+                T_ret=({p_: network_temperatures(self.demand_data, p_)[1] for p_ in self.investment_years}
                        if "return_temp" in self.demand_data.columns else None),
             )
             logger.info("BTES constraints added to RD model.")

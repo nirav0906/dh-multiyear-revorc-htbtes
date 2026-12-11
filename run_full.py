@@ -81,7 +81,8 @@ GRB_THREADS = int(os.environ.get('GRB_THREADS', 40))
 
 _CASE_DIR     = Path(__file__).parent.resolve()
 
-from dh_multiyear.data_loader import load_all_munich_data, build_uc_params
+from dh_multiyear.data_loader import (load_all_munich_data, build_uc_params,
+                                      network_temperatures)
 from dh_multiyear.models.full_model import DistrictHeatingModelFull
 from dh_multiyear.utils.solver import get_solver_name
 from run_rd import (derive_saphea_capacities, derive_hthp_capex,
@@ -100,14 +101,15 @@ SOLVE_MIPGAP       = float(os.environ.get('MIPGAP', '0.0025'))  # match run_rd
 SOLVE_TIMELIMIT_S  = int(os.environ.get('TIMELIMIT_S', 48 * 3600))   # 2 days
 
 
-def _saphea_cop_profile(demand, resource):
-    """Per-hour SAPHEA standard COP for the HTHP (supply-temp driven).
+def _saphea_cop_profile(demand, resource, year):
+    """Per-hour SAPHEA standard COP for the HTHP in one milestone (supply-temp driven).
 
     Computed before model build so the precomputed electricity-cost coefficients
-    use the dynamic COP. COP_std = η·(T_sup+273.15)/(T_sup−T_inject_min) + 1.
+    use the dynamic COP. COP_std = η·(T_sup+273.15)/(T_sup−T_inject_min) + 1, with
+    the milestone's own supply temperature and injection floor.
     """
     eta = resource["carnot_eta"]; T_min = resource["T_inject_min"]
-    supply = demand['supply_temp'].values
+    supply, _ = network_temperatures(demand, year)
     cop = np.empty(len(supply))
     for h in range(len(supply)):
         T_s = float(supply[h])
@@ -115,53 +117,56 @@ def _saphea_cop_profile(demand, resource):
     return cop
 
 
-def _build_saphea_coupling_full(model, demand, resource):
+def _build_saphea_coupling_full(model, demand, resource_by_p):
     """SAPHEA 3-mode geothermal+HTHP coupling at full 8760-h resolution.
 
-    Port of run_rd._build_saphea_coupling from (REP_DAYS, HOURS) to (HOURS),
-    using the raw measured supply/return-temperature profiles directly.
+    Port of run_rd._build_saphea_coupling from (REP_DAYS, HOURS) to (PERIODS, HOURS),
+    using the hourly supply/return-temperature profiles directly. ``resource_by_p``
+    holds the brine resource of every milestone ({period: dict}), so a production
+    temperature or brine flow that changes over the horizon is honoured per period.
     """
     m = model.model
     if HTHP_TECH not in model.technologies:
         logger.warning(f"'{HTHP_TECH}' not in technologies — SAPHEA skipped")
         return
 
-    mdot = resource["brine_mass_flow"]; cp = resource["brine_cp"]
-    T_prod = resource["T_prod"]; T_min = resource["T_inject_min"]
-    PINCH_K = resource["direct_hx_pinch"]; eta = resource["carnot_eta"]
-    design = derive_saphea_capacities(resource)
-    Q_geo_du_design = design["Q_geo_du"]; Q_evap_ti = design["Q_evap_ti"]
-
-    def _q_brine(dT):
-        return mdot * cp * max(dT, 0.0) / 1000.0
-
-    supply = demand['supply_temp'].values
-    ret    = demand['return_temp'].values
-    T = len(supply)
-
+    periods = sorted(model.investment_years)
+    T = 8760
     coupling_ci, hp_max_ti, q_geo_du, geo_delta, ti_req = {}, {}, {}, {}, {}
     ci_hp_ceiling = {}; cop_log = []
-    for h in range(T):
-        T_s = float(supply[h]); T_ret = float(ret[h]); T_woHP = T_ret + PINCH_K
-        q_du = min(_q_brine(T_prod - T_ret), Q_geo_du_design)
-        q_ci = _q_brine(T_prod - T_woHP)
-        q_geo_du[h] = q_du; geo_delta[h] = q_du - q_ci
-        dT_lift = max(T_s - T_min, 1.0)
-        cop_saphea = eta * (T_s + 273.15) / dT_lift
-        cop_std = cop_saphea + 1.0
-        dT_evap_ci = T_woHP - T_min; dT_direct = T_prod - T_woHP
-        coupling_ci[h] = (dT_evap_ci / dT_direct) * (1.0 + 1.0 / cop_saphea)
-        hp_max_ti[h] = Q_evap_ti * (1.0 + 1.0 / cop_saphea)
-        ci_hp_ceiling[h] = q_ci * coupling_ci[h]
-        ti_req[h] = int(T_s > T_prod)
-        m.efficiency[HTHP_TECH, h].set_value(cop_std)
-        cop_log.append(cop_std)
+    for p in periods:
+        resource = resource_by_p[p]
+        mdot = resource["brine_mass_flow"]; cp = resource["brine_cp"]
+        T_prod = resource["T_prod"]; T_min = resource["T_inject_min"]
+        PINCH_K = resource["direct_hx_pinch"]; eta = resource["carnot_eta"]
+        design = derive_saphea_capacities(resource)
+        Q_geo_du_design = design["Q_geo_du"]; Q_evap_ti = design["Q_evap_ti"]
 
-    m.hthp_coupling_ratio = pyo.Param(m.HOURS, initialize=coupling_ci)
-    m.hthp_hp_max_ti      = pyo.Param(m.HOURS, initialize=hp_max_ti)
-    m.q_geo_du_cap        = pyo.Param(m.HOURS, initialize=q_geo_du)
-    m.geo_delta_ci        = pyo.Param(m.HOURS, initialize=geo_delta)
-    m.ti_required         = pyo.Param(m.HOURS, initialize=ti_req, within=pyo.Binary)
+        def _q_brine(dT):
+            return mdot * cp * max(dT, 0.0) / 1000.0
+
+        supply, ret = network_temperatures(demand, p)
+        for h in range(T):
+            T_s = float(supply[h]); T_ret = float(ret[h]); T_woHP = T_ret + PINCH_K
+            q_du = min(_q_brine(T_prod - T_ret), Q_geo_du_design)
+            q_ci = _q_brine(T_prod - T_woHP)
+            q_geo_du[p, h] = q_du; geo_delta[p, h] = q_du - q_ci
+            dT_lift = max(T_s - T_min, 1.0)
+            cop_saphea = eta * (T_s + 273.15) / dT_lift
+            cop_std = cop_saphea + 1.0
+            dT_evap_ci = T_woHP - T_min; dT_direct = T_prod - T_woHP
+            coupling_ci[p, h] = (dT_evap_ci / dT_direct) * (1.0 + 1.0 / cop_saphea)
+            hp_max_ti[p, h] = Q_evap_ti * (1.0 + 1.0 / cop_saphea)
+            ci_hp_ceiling[p, h] = q_ci * coupling_ci[p, h]
+            ti_req[p, h] = int(T_s > T_prod)
+            m.efficiency[HTHP_TECH, p, h].set_value(cop_std)
+            cop_log.append(cop_std)
+
+    m.hthp_coupling_ratio = pyo.Param(m.PERIODS, m.HOURS, initialize=coupling_ci)
+    m.hthp_hp_max_ti      = pyo.Param(m.PERIODS, m.HOURS, initialize=hp_max_ti)
+    m.q_geo_du_cap        = pyo.Param(m.PERIODS, m.HOURS, initialize=q_geo_du)
+    m.geo_delta_ci        = pyo.Param(m.PERIODS, m.HOURS, initialize=geo_delta)
+    m.ti_required         = pyo.Param(m.PERIODS, m.HOURS, initialize=ti_req, within=pyo.Binary)
 
     _q_hthp_max = float(model.technologies[HTHP_TECH]['max_output_MW'])
 
@@ -173,34 +178,34 @@ def _build_saphea_coupling_full(model, demand, resource):
     m.mode_mutex = pyo.Constraint(m.PERIODS, m.HOURS,
         rule=lambda m, p, h: m.y_ci[p, h] + m.y_ti[p, h] <= 1)
     m.ti_force = pyo.Constraint(m.PERIODS, m.HOURS,
-        rule=lambda m, p, h: m.y_ti[p, h] >= m.ti_required[h])
+        rule=lambda m, p, h: m.y_ti[p, h] >= m.ti_required[p, h])
     m.ti_block = pyo.Constraint(m.PERIODS, m.HOURS,
-        rule=lambda m, p, h: m.y_ti[p, h] <= m.ti_required[h])
+        rule=lambda m, p, h: m.y_ti[p, h] <= m.ti_required[p, h])
     m.ci_block_ti = pyo.Constraint(m.PERIODS, m.HOURS,
-        rule=lambda m, p, h: m.y_ci[p, h] <= 1 - m.ti_required[h])
+        rule=lambda m, p, h: m.y_ci[p, h] <= 1 - m.ti_required[p, h])
     m.geo_mode_cap = pyo.Constraint(m.PERIODS, m.HOURS,
         rule=lambda m, p, h: m.gen[GEO_TECH, p, h]
-            <= m.q_geo_du_cap[h] * (1 - m.y_ti[p, h]) - m.geo_delta_ci[h] * m.y_ci[p, h])
+            <= m.q_geo_du_cap[p, h] * (1 - m.y_ti[p, h]) - m.geo_delta_ci[p, h] * m.y_ci[p, h])
     m.hthp_mode_off = pyo.Constraint(m.PERIODS, m.HOURS,
         rule=lambda m, p, h: m.gen[HTHP_TECH, p, h]
             <= _q_hthp_max * (m.y_ci[p, h] + m.y_ti[p, h]))
     m.hthp_ci_coupling = pyo.Constraint(m.PERIODS, m.HOURS,
         rule=lambda m, p, h: m.gen[HTHP_TECH, p, h]
-            <= m.gen[GEO_TECH, p, h] * m.hthp_coupling_ratio[h] + _q_hthp_max * (1 - m.y_ci[p, h]))
+            <= m.gen[GEO_TECH, p, h] * m.hthp_coupling_ratio[p, h] + _q_hthp_max * (1 - m.y_ci[p, h]))
     m.hthp_ti_cap = pyo.Constraint(m.PERIODS, m.HOURS,
         rule=lambda m, p, h: m.gen[HTHP_TECH, p, h]
-            <= m.hthp_hp_max_ti[h] * m.y_ti[p, h] + _q_hthp_max * (1 - m.y_ti[p, h]))
+            <= m.hthp_hp_max_ti[p, h] * m.y_ti[p, h] + _q_hthp_max * (1 - m.y_ti[p, h]))
 
     cop_arr = np.array(cop_log)
     logger.info(
         f"SAPHEA-full built — COP_std {cop_arr.min():.2f}–{cop_arr.max():.2f} "
-        f"(mean {cop_arr.mean():.2f}); TI slots {sum(ti_req.values())}/{T}; "
+        f"(mean {cop_arr.mean():.2f}); TI slots {sum(ti_req.values())}/{T * len(periods)}; "
         f"geo DU {min(q_geo_du.values()):.2f}–{max(q_geo_du.values()):.2f} MW"
     )
-    model._saphea_design = design
+    model._saphea_design = derive_saphea_capacities(resource_by_p[periods[0]])
 
 
-def _build_revorc_full(model, demand, resource, cfg):
+def _build_revorc_full(model, demand, resource_by_p, cfg):
     """Series revORC at full 8760-h resolution (port of run_rd._build_revorc).
 
     Identical physics to the RD version: ORC parallel at the wellhead (FLEXGEO
@@ -219,12 +224,16 @@ def _build_revorc_full(model, demand, resource, cfg):
         raise ValueError("revORC needs the 'ambient_temp' column in Munich_DH_data.xlsx")
 
     T = 8760
-    rep_amb = demand["ambient_temp"].values[:T].reshape(365, 24)
-    rep_sup = demand["supply_temp"].values[:T].reshape(365, 24)
-    rep_ret = demand["return_temp"].values[:T].reshape(365, 24)
-    maps = build_revorc_maps(rep_amb, rep_sup, rep_ret, resource, cfg)
-    q_in  = {d * 24 + hh: v for (d, hh), v in maps["orc_q_in_MW"].items()}
-    p_net = {d * 24 + hh: v for (d, hh), v in maps["orc_p_net_MW"].items()}
+    # One map per milestone: the brine (production temperature, pressure) and the
+    # network temperatures of that milestone. Identical inputs hit the disk cache.
+    q_in, p_net = {}, {}
+    for p in sorted(model.investment_years):
+        sup, ret = network_temperatures(demand, p)
+        maps = build_revorc_maps(demand["ambient_temp"].values[:T].reshape(365, 24),
+                                 sup.reshape(365, 24), ret.reshape(365, 24),
+                                 resource_by_p[p], cfg)
+        q_in[p]  = {d * 24 + hh: v for (d, hh), v in maps["orc_q_in_MW"].items()}
+        p_net[p] = {d * 24 + hh: v for (d, hh), v in maps["orc_p_net_MW"].items()}
     mod_MW = cfg["module_hp_MWth"]
 
     m.orc_share = pyo.Var(m.PERIODS, m.HOURS, domain=pyo.NonNegativeReals)
@@ -258,8 +267,8 @@ def _build_revorc_full(model, demand, resource, cfg):
     # so it must NOT be ORC-usable (prevents phantom winter ORC operation).
     m.revorc_brine = pyo.Constraint(m.PERIODS, m.HOURS,
         rule=lambda m, p, h: m.gen[GEO_TECH, p, h] - m.reinjection[p, h]
-            + m.orc_share[p, h] * q_in[h]
-            <= m.q_geo_du_cap[h] - m.geo_delta_ci[h] * m.y_ci[p, h])
+            + m.orc_share[p, h] * q_in[p][h]
+            <= m.q_geo_du_cap[p, h] - m.geo_delta_ci[p, h] * m.y_ci[p, h])
 
     # Series-HP CI coupling: shares the low-grade slice with the HTHP.
     M_rev = cfg["max_modules"] * mod_MW
@@ -268,7 +277,7 @@ def _build_revorc_full(model, demand, resource, cfg):
         rule=lambda m, p, h: m.gen[REVORC_TECH, p, h] <= M_rev * m.y_ci[p, h])
     m.revorc_ci_slice = pyo.Constraint(m.PERIODS, m.HOURS,
         rule=lambda m, p, h: m.gen[REVORC_TECH, p, h] + m.gen[HTHP_TECH, p, h]
-            <= m.gen[GEO_TECH, p, h] * m.hthp_coupling_ratio[h]
+            <= m.gen[GEO_TECH, p, h] * m.hthp_coupling_ratio[p, h]
                + (M_rev + _q_hthp_max) * (1 - m.y_ci[p, h]))
 
     # REVORC_EXCLUSIVE overrides the sheet, as in run_rd (N6 sets it to 0 so both
@@ -289,7 +298,7 @@ def _build_revorc_full(model, demand, resource, cfg):
         m.orc_pump_extra = pyo.Var(m.PERIODS, m.HOURS, domain=pyo.NonNegativeReals)
         m.orc_pump_def = pyo.Constraint(m.PERIODS, m.HOURS,
             rule=lambda m, p, h: m.orc_pump_extra[p, h]
-                >= m.orc_share[p, h] * q_in[h] - m.reinjection[p, h])
+                >= m.orc_share[p, h] * q_in[p][h] - m.reinjection[p, h])
 
     # ORC revenue (+ pump cost) in the objective, same discounting as the model.
     _EPS = 1e-4
@@ -309,7 +318,7 @@ def _build_revorc_full(model, demand, resource, cfg):
         buy  = model._elec_arr_by_period[p]
         for h in range(T):
             extra = extra + m.orc_share[p, h] * (
-                (_EPS - p_net[h] * (float(sell[h]) - vom_orc)) * pv)
+                (_EPS - p_net[p][h] * (float(sell[h]) - vom_orc)) * pv)
             if k_pump > 0:
                 # Floor the purchase price at zero: orc_pump_extra is bounded from
                 # below only, so a negative price would make extra pumping a reward
@@ -320,11 +329,13 @@ def _build_revorc_full(model, demand, resource, cfg):
                     k_pump * max(float(buy[h]), 0.0) * pv)
     m.total_cost.expr = m.total_cost.expr + extra
 
+    # q_in / p_net: {period: {hour: MW}} (brine heat drawn and net electricity per module)
     model._revorc = {"q_in": q_in, "p_net": p_net, "cfg": cfg}
+    _pn_all = [v for d in p_net.values() for v in d.values()]
     logger.info(
         f"revORC-full built (parallel ORC + SERIES HP, series-trained COP) — "
         f"≤ {cfg['max_modules']:.0f} × {mod_MW:.1f} MW_th modules, "
-        f"ORC P_net {min(p_net.values())*1e3:.0f}–{max(p_net.values())*1e3:.0f} kW/module"
+        f"ORC P_net {min(_pn_all)*1e3:.0f}–{max(_pn_all)*1e3:.0f} kW/module"
     )
 
 
@@ -378,9 +389,9 @@ def _add_grid_capacity_charge_full(model, fee_eur_per_kW_yr, k_pump=0.0):
     has_pump = hasattr(m, "orc_pump_extra") and k_pump > 0
 
     def _peak_rule(mm, p_, h_):
-        draw = sum(mm.gen[t, p_, h_] / float(pyo.value(mm.efficiency[t, h_]))
+        draw = sum(mm.gen[t, p_, h_] / float(pyo.value(mm.efficiency[t, p_, h_]))
                    for t in elec_techs
-                   if float(pyo.value(mm.efficiency[t, h_])) > 1e-9)
+                   if float(pyo.value(mm.efficiency[t, p_, h_])) > 1e-9)
         if has_pump:
             draw = draw + k_pump * mm.orc_pump_extra[p_, h_]
         return mm.elec_peak[p_] >= draw
@@ -439,9 +450,9 @@ def main():
     # left as fitted at 55/80 C; only the dispatch-side temperatures move).
     _shift = float(os.environ.get('NET_TEMP_SHIFT_K', 0) or 0)
     if _shift:
-        for _c in ('supply_temp', 'return_temp', 'supply_temp_fixed', 'return_temp_fixed'):
-            if _c in demand.columns:
-                demand[_c] = demand[_c] - _shift
+        for _c in [c for c in demand.columns
+                   if c.startswith(('supply_temp', 'return_temp'))]:
+            demand[_c] = demand[_c] - _shift
         logger.warning(f"NET_TEMP_SHIFT_K={_shift:g}: supply now "
                        f"{demand['supply_temp'].min():.0f}-{demand['supply_temp'].max():.0f} C, return "
                        f"{demand['return_temp'].min():.0f}-{demand['return_temp'].max():.0f} C")
@@ -508,10 +519,16 @@ def main():
 
     # ── SAPHEA resource-driven capacities (override tech-sheet ratings) ──
     resource = extra['geo_resource']
+    # Brine resource per milestone (year columns of the 'Geothermal Resource' sheet;
+    # equal to `resource` everywhere when the sheet has none). The plant ratings in
+    # the technology dict are the largest design values over the horizon; the hourly
+    # ceilings of each milestone are enforced by _build_saphea_coupling_full.
+    resource_by_p = extra.get('geo_resource_by_period') or {p: resource for p in INVESTMENT_YEARS}
+    design_by_p = {p: derive_saphea_capacities(resource_by_p[p]) for p in INVESTMENT_YEARS}
     design   = derive_saphea_capacities(resource)
-    techs[GEO_TECH]['max_output_MW']         = design['Q_geo_du']
-    techs[GEO_TECH]['installed_capacity_MW'] = design['Q_geo_du']
-    techs[HTHP_TECH]['max_output_MW']        = design['Q_hthp_max']
+    techs[GEO_TECH]['max_output_MW']         = max(d['Q_geo_du'] for d in design_by_p.values())
+    techs[GEO_TECH]['installed_capacity_MW'] = techs[GEO_TECH]['max_output_MW']
+    techs[HTHP_TECH]['max_output_MW']        = max(d['Q_hthp_max'] for d in design_by_p.values())
     capex_curve = extra.get('hthp_capex_curve') or []
     if capex_curve and os.environ.get('HTHP_CAPEX_EXCEL') == '1':
         logger.info(f"  HTHP_CAPEX_EXCEL=1: keeping the tech-sheet CAPEX "
@@ -537,7 +554,8 @@ def main():
     # electricity-cost coefficients use it. The revORC-HP gets its OWN hourly COP
     # from the series-trained FLEXGEO surrogate (below) — both are then charged
     # hourly at buy_price/COP by the precomputed coefficients.
-    cop_profile = _saphea_cop_profile(demand, resource) if HTHP_TECH in techs else None
+    cop_profile = ({p: _saphea_cop_profile(demand, resource_by_p[p], p) for p in INVESTMENT_YEARS}
+                   if HTHP_TECH in techs else None)
     eff_profiles = {}
     if cop_profile is not None:
         eff_profiles[HTHP_TECH] = cop_profile
@@ -550,17 +568,20 @@ def main():
             # variable-cost coefficients numerically: a post-build set_value() on
             # m.efficiency would never reach the objective. The maps are disk-cached
             # on a hash of the input profiles, so this second call is free.
-            _hp_maps = build_revorc_maps(
-                demand['ambient_temp'].values[:8760].reshape(365, 24),
-                demand['supply_temp'].values[:8760].reshape(365, 24),
-                demand['return_temp'].values[:8760].reshape(365, 24),
-                resource, revorc_cfg)
-            eff_profiles[REVORC_TECH] = np.array(
-                [_hp_maps['hp_cop'][(d, h)] for d in range(365) for h in range(24)])
+            eff_profiles[REVORC_TECH] = {}
+            for _p in INVESTMENT_YEARS:
+                _sup, _ret = network_temperatures(demand, _p)
+                _hp_maps = build_revorc_maps(
+                    demand['ambient_temp'].values[:8760].reshape(365, 24),
+                    _sup.reshape(365, 24), _ret.reshape(365, 24),
+                    resource_by_p[_p], revorc_cfg)
+                eff_profiles[REVORC_TECH][_p] = np.array(
+                    [_hp_maps['hp_cop'][(d, h)] for d in range(365) for h in range(24)])
+            _all_cop = np.concatenate(list(eff_profiles[REVORC_TECH].values()))
             logger.info(
                 f"revORC HP mode uses the series-trained surrogate COP "
-                f"(hourly mean {eff_profiles[REVORC_TECH].mean():.2f}, range "
-                f"{eff_profiles[REVORC_TECH].min():.2f}-{eff_profiles[REVORC_TECH].max():.2f}); "
+                f"(hourly mean {_all_cop.mean():.2f}, range "
+                f"{_all_cop.min():.2f}-{_all_cop.max():.2f}); "
                 f"the SAPHEA HTHP COP is not substituted")
 
     btes_json = root / 'data' / 'btes' / 'btes_hourly_params.json'
@@ -601,9 +622,9 @@ def main():
         logger.info("Reinjection bounded by geothermal generation "
                     f"({len(_m.PERIODS) * 8760} constraints)")
 
-    _build_saphea_coupling_full(model, demand, resource)
+    _build_saphea_coupling_full(model, demand, resource_by_p)
     if revorc_cfg:
-        _build_revorc_full(model, demand, resource, revorc_cfg)
+        _build_revorc_full(model, demand, resource_by_p, revorc_cfg)
 
     # Leistungspreis Netzkosten on the peak electrical draw. Called after the
     # SAPHEA and revORC blocks so the hourly COPs are final.
@@ -821,8 +842,8 @@ def _save_full_results(model, results_dir, wall):
             q_in  = model._revorc['q_in']
             mod_MW = model._revorc['cfg']['module_hp_MWth']
             share = np.array([pyo.value(m.orc_share[p, h]) for h in m.HOURS])
-            pn    = np.array([p_net[h] for h in m.HOURS])
-            qi    = np.array([q_in[h] for h in m.HOURS])
+            pn    = np.array([p_net[p][h] for h in m.HOURS])
+            qi    = np.array([q_in[p][h] for h in m.HOURS])
             sell  = np.asarray(model._sell_arr_by_period[p], dtype=float)
             rev_gen = np.array([pyo.value(m.gen[REVORC_TECH, p, h]) for h in m.HOURS])
             row.update({

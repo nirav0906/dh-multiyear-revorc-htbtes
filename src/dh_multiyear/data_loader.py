@@ -231,6 +231,18 @@ def load_munich_demand(
         if col in df.columns:
             result[col] = df[col].values
 
+    # Optional per-milestone network temperatures: supply_temp_<year>, return_temp_<year>.
+    # A milestone without its own column falls back to the single series above
+    # (see network_temperatures()).
+    temp_years = set()
+    for col in df.columns:
+        m_t = re.match(r'(supply|return)_temp_(\d{4})$', str(col).strip(), re.I)
+        if m_t:
+            result[f"{m_t.group(1).lower()}_temp_{m_t.group(2)}"] = df[col].values
+            temp_years.add(int(m_t.group(2)))
+    if temp_years:
+        logger.info(f"  Per-milestone network temperatures for {sorted(temp_years)}")
+
     # Electricity buy/sell prices per period
     elec_found, sell_found = [], []
     for col in df.columns:
@@ -263,6 +275,21 @@ def load_munich_demand(
             f"{result['return_temp'].max():.1f} °C"
         )
     return result
+
+
+def network_temperatures(demand: pd.DataFrame, year: int):
+    """
+    Hourly network supply and return temperature of one milestone year.
+
+    Returns ``(supply, return)`` as two float arrays of 8760 values in °C. The
+    milestone's own columns ``supply_temp_<year>`` / ``return_temp_<year>`` are
+    used when the hourly workbook has them; otherwise the single ``supply_temp`` /
+    ``return_temp`` series, which then applies to every milestone.
+    """
+    sup_col = f"supply_temp_{year}" if f"supply_temp_{year}" in demand.columns else "supply_temp"
+    ret_col = f"return_temp_{year}" if f"return_temp_{year}" in demand.columns else "return_temp"
+    return (demand[sup_col].values[:8760].astype(float),
+            demand[ret_col].values[:8760].astype(float))
 
 
 # ── Extra parameters (extra sheet) ────────────────────────────────────────────
@@ -325,6 +352,22 @@ def load_extra_parameters(filepath: str | Path) -> Dict[str, Any]:
 
 # ── Geothermal brine resource ────────────────────────────────────────────────
 
+GEO_RESOURCE_REQUIRED = {
+    "brine_mass_flow", "brine_cp", "T_prod", "T_inject_min",
+    "T_return_design", "direct_hx_pinch", "carnot_eta", "T_supply_design",
+    "p_brine_bar",
+}
+
+
+def _read_geothermal_resource_sheet(filepath: Path) -> pd.DataFrame:
+    if "Geothermal Resource" not in pd.ExcelFile(filepath).sheet_names:
+        raise DataLoadError(
+            f"Sheet 'Geothermal Resource' not found in {filepath.name}. "
+            "Add it with columns: parameter, value, unit."
+        )
+    return pd.read_excel(filepath, sheet_name="Geothermal Resource")
+
+
 def load_geothermal_resource(filepath: str | Path) -> Dict[str, float]:
     """
     Load the geothermal brine resource parameters from the 'Geothermal Resource'
@@ -332,30 +375,23 @@ def load_geothermal_resource(filepath: str | Path) -> Dict[str, float]:
     calculation in run_rd.py — the geo direct-use, capacity-increase, HTHP
     evaporator and COP are all derived from these inputs instead of hard-coded.
 
-    Returns a dict keyed by parameter name, e.g.::
+    Returns the ``value`` column as a flat dict keyed by parameter name, e.g.::
 
         {"brine_mass_flow": 81.52, "brine_cp": 4.18, "T_prod": 106.0,
          "T_inject_min": 45.0, "T_return_design": 55.0, "direct_hx_pinch": 10.0,
          "carnot_eta": 0.4212, "p_brine_bar": 16.0}
+
+    Values that change over the milestones are read by
+    :func:`load_geothermal_resource_by_period`.
     """
     filepath = Path(filepath)
-    if "Geothermal Resource" not in pd.ExcelFile(filepath).sheet_names:
-        raise DataLoadError(
-            f"Sheet 'Geothermal Resource' not found in {filepath.name}. "
-            "Add it with columns: parameter, value, unit."
-        )
-    df = pd.read_excel(filepath, sheet_name="Geothermal Resource")
+    df = _read_geothermal_resource_sheet(filepath)
     params = {
         str(row["parameter"]).strip(): float(row["value"])
         for _, row in df.iterrows()
         if pd.notna(row.get("parameter")) and pd.notna(row.get("value"))
     }
-    required = {
-        "brine_mass_flow", "brine_cp", "T_prod", "T_inject_min",
-        "T_return_design", "direct_hx_pinch", "carnot_eta", "T_supply_design",
-        "p_brine_bar",
-    }
-    missing = required - set(params)
+    missing = GEO_RESOURCE_REQUIRED - set(params)
     if missing:
         raise DataLoadError(
             f"'Geothermal Resource' sheet is missing parameters: {sorted(missing)}"
@@ -365,6 +401,51 @@ def load_geothermal_resource(filepath: str | Path) -> Dict[str, float]:
         f"{params['T_prod']}°C → {params['T_inject_min']}°C) from {filepath.name}"
     )
     return params
+
+
+def load_geothermal_resource_by_period(
+    filepath: str | Path,
+    investment_years,
+) -> Dict[int, Dict[str, float]]:
+    """
+    Brine resource parameters per milestone year.
+
+    The 'Geothermal Resource' sheet may carry one extra column per milestone year
+    (header ``2025``, ``2030``, …). A cell in such a column overrides the
+    ``value`` column for that parameter in that milestone; an empty cell, or a
+    missing year column, keeps ``value``. This is how a reservoir model hands over
+    a declining production temperature or a changing brine flow.
+
+    Returns ``{year: flat dict}`` with the same keys as
+    :func:`load_geothermal_resource`, one complete dict per milestone, so every
+    consumer can take the dict of its period and need not know about the sheet.
+    """
+    filepath = Path(filepath)
+    base = load_geothermal_resource(filepath)
+    df = _read_geothermal_resource_sheet(filepath)
+    year_cols = {}
+    for col in df.columns:
+        m_y = re.match(r"^\s*(\d{4})(\.0)?\s*$", str(col))
+        if m_y and int(m_y.group(1)) in set(int(y) for y in investment_years):
+            year_cols[int(m_y.group(1))] = col
+    by_period = {}
+    for year in sorted(int(y) for y in investment_years):
+        params = dict(base)
+        if year in year_cols:
+            for _, row in df.iterrows():
+                name, val = row.get("parameter"), row.get(year_cols[year])
+                if pd.notna(name) and pd.notna(val) and str(val).strip() != "":
+                    params[str(name).strip()] = float(val)
+        by_period[year] = params
+    changed = sorted({k for p in by_period.values() for k, v in p.items() if v != base[k]})
+    if changed:
+        logger.info(
+            "  Per-milestone geothermal resource: "
+            + "; ".join(
+                f"{k} " + "/".join(f"{by_period[y][k]:g}" for y in sorted(by_period))
+                for k in changed)
+        )
+    return by_period
 
 
 # ── HTHP CAPEX curve ──────────────────────────────────────────────────────────
@@ -485,6 +566,8 @@ def load_all_munich_data(
     demand       = load_munich_demand(demand_file)
     extra_params = load_extra_parameters(tech_file)
     extra_params["geo_resource"]    = load_geothermal_resource(tech_file)
+    extra_params["geo_resource_by_period"] = load_geothermal_resource_by_period(
+        tech_file, extra_params["investment_years"])
     extra_params["hthp_capex_curve"] = load_hthp_capex_curve(tech_file)
     hp_params    = load_hp_cop_parameters(tech_file)
     return technologies, storage, prices, demand, extra_params, hp_params

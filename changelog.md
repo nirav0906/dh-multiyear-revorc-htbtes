@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Per-milestone brine resource: year-headed columns in the `Geothermal Resource` sheet
+  override the `value` column for that milestone (e.g. a declining `T_prod` from a reservoir
+  model). Direct-use ceiling, mode coupling, HTHP COP and revORC maps are evaluated per
+  milestone in `run_rd.py` and `run_full.py`; plant ratings are the horizon maximum.
+- Per-milestone network temperatures: optional `supply_temp_<year>` / `return_temp_<year>`
+  columns in the hourly workbook, used by the geothermal modes, the revORC maps and the
+  HT-BTES discharge rule. `network_temperatures(demand, year)` in `data_loader.py` selects
+  them. The full model's efficiency parameter is now indexed by period as well.
+- `NET_TEMP_SHIFT_K` shifts every supply/return temperature column.
+- New test `tests/test_per_period_inputs.py` (declining production temperature, colder
+  network in the last milestone). Existing references unchanged.
+
 ## 0.1.0 (2026-10-14)
 
 First public version of the paper-2 code.
