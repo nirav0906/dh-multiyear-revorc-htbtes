@@ -133,6 +133,7 @@ how to set the model up for your own DH system.
 
 ## Documentation
 
+- [Output contract](docs/output_contract.md) — every result file and column, units, brine-side formulas and mode codes
 - [Getting Started guide](docs/getting_started.md) — installation, inputs, running, outputs,
   adapting the model to another case, troubleshooting.
 - [Geothermal plant operating modes](docs/SAPHEA_modes_and_integration.md) — how the direct-use,

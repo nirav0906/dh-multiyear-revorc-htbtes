@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `docs/output_contract.md`: every output file and column, with the brine-side formulas and
+  the mode codes, for programs that read the results.
+- HT-BTES library validity (charge temperature, network, discharge flow) and the recipe to
+  regenerate a library for another brine or network in `docs/getting_started.md` section 10.
+- `data/Munich_tech_data.xlsx`: the 10 MW cap on the gas boiler is removed (0 = unlimited,
+  as in `Munich_tech_data_v3.xlsx`). It was not binding in the representative-day
+  references, which are unchanged, but made the full-year N1 example infeasible in two
+  peak hours of 2045.
 - Brine-side columns in every dispatch table (`rep_dispatch_<year>.csv`,
   `dispatch_hourly_<year>.csv`, the `dispatch_<year>` sheets, and `dispatch_<year>.csv` of
   the full model, now written for every milestone): `Geo_mode`, `revORC_ORC_modules`,
