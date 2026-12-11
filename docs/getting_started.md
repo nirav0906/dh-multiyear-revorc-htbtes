@@ -308,8 +308,18 @@ Each run writes `results/<rd|full|rh|RESULTS_SUBDIR>/MILP_<timestamp>_<SCENARIO>
 | File | Content |
 |---|---|
 | `results_rd.xlsx` | sheets `summary` (objective, model size), `computational`, `capacity`, `generation`, `cost_co2_breakdown`, `co2_by_tech`, `running_cost_by_tech`, `capex_by_tech`, `fuel_cost_by_tech`, `dispatch_<year>`, `mode_stats`, `mode_hours`, `mode_heat_gen`, `hthp_economics`, `mode_dispatch_<year>` |
-| `dispatch_hourly_<year>.csv` | hourly demand of that milestone, heat per technology, storage discharge/charge (only storages that are used), ORC electricity output (with revORC). Reinjected heat is in the `dispatch_<year>` sheet of `results_rd.xlsx` and in `rep_dispatch_<year>.csv`, the geothermal operating mode per hour in the `mode_dispatch_<year>` sheet |
-| `rep_dispatch_<year>.csv` | (rd) dispatch on the representative days |
+| `dispatch_hourly_<year>.csv` | hourly demand of that milestone, heat per technology, storage discharge/charge (only storages that are used), ORC electricity output (with revORC), and the brine-side columns below. Reinjected heat is in the `dispatch_<year>` sheet of `results_rd.xlsx` and in `rep_dispatch_<year>.csv` |
+| `rep_dispatch_<year>.csv` | (rd) dispatch on the representative days, same columns plus `rep_day`, `weight_days`, `Reinjection_MW` |
+| `dispatch_<year>.csv` | (full) hourly dispatch of every milestone with the same brine-side columns |
+
+Brine-side columns (`dh_multiyear/brine.py`), written wherever the model has the
+corresponding components: `Geo_mode` (0 direct use, 1 capacity increase, 2 temperature
+increase), `revORC_ORC_modules`, `revORC_HP_modules`, `revORC_mode` (0 off, 1 ORC, 2 HP,
+3 both), `Brine_heat_MW` (heat drawn from the brine: direct use net of the reinjected
+must-run surplus, ORC evaporators, series heat pumps as output minus electricity) and
+`T_reinjection_C` = `T_prod − 1000·Brine_heat_MW / (brine_mass_flow·brine_cp)` with the
+resource of that milestone. It never falls below `T_inject_min`, because every mode ceiling
+is derived from the same flow and floor.
 | `lcoh_by_period.csv` | levelised cost of heat per milestone |
 | `computational_params.csv`, `tsa_summary.csv` | model size and solve time, clustering error |
 | `gurobi.log`, `run.log`, `incumbent_<k>.sol` | solver log, run log, incumbents (every new incumbent is saved, so a stopped run still has its best solution) |

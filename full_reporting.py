@@ -141,6 +141,7 @@ class FullAsRD:
         self.demand_data = full_model.demand_data
         self.discount_rate_by_period = full_model.discount_rate_by_period
         self._saphea_design = getattr(full_model, "_saphea_design", None)
+        self._geo_resource_by_p = getattr(full_model, "_geo_resource_by_p", None)
 
         identity = list(range(365))
 

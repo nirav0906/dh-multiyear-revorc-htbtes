@@ -106,6 +106,7 @@ from dh_multiyear.models.rd_model import DistrictHeatingModel
 from dh_multiyear.utils.solver import get_solver_name
 from dh_multiyear.colors import TECH_COLORS, get_color
 from dh_multiyear.orc_surrogate_maps import load_revorc_config, build_revorc_maps
+from dh_multiyear import brine as _brine
 
 # ── Settings ──────────────────────────────────────────────────────────────────
 # INVESTMENT_YEARS and N_TYPICAL_DAYS are loaded from the 'extra' sheet of
@@ -267,6 +268,63 @@ def _reconstruct_8760(model, year):
     return pd.DataFrame(gen_data), stor_discharge, stor_charge
 
 
+def _brine_columns(model, year, d, h):
+    """Brine-side bookkeeping of one (year, rep_day, hour) slot for the dispatch tables.
+
+    Returns a dict with (when the model has the corresponding components):
+      Geo_mode            0 DU / 1 CI / 2 TI               (SAPHEA binaries)
+      revORC_ORC_modules, revORC_HP_modules, revORC_mode   (0 off / 1 ORC / 2 HP / 3 both)
+      Brine_heat_MW       heat drawn from the brine (direct use net of reinjection,
+                          ORC evaporators, series heat pumps)
+      T_reinjection_C     T_prod - Q_brine / (m_dot cp) of the milestone's resource
+    See dh_multiyear/brine.py for the formulas and docs/output_contract.md.
+    """
+    m = model.model
+    out = {}
+    if hasattr(m, 'y_ci') and hasattr(m, 'y_ti'):
+        out['Geo_mode'] = _brine.geo_mode_code(pyo.value(m.y_ci[year, d, h]),
+                                               pyo.value(m.y_ti[year, d, h]))
+    heat_pumps = []
+    orc_brine = 0.0
+    if HTHP_TECH in model.technologies and hasattr(m, 'y_ci'):
+        heat_pumps.append((pyo.value(m.gen[HTHP_TECH, year, d, h]),
+                           pyo.value(m.efficiency[HTHP_TECH, year, d, h])))
+    if hasattr(m, 'orc_share') and hasattr(model, '_revorc'):
+        orc_mod = pyo.value(m.orc_share[year, d, h])
+        hp_mod = pyo.value(m.hp_share[year, d, h])
+        out['revORC_ORC_modules'] = orc_mod
+        out['revORC_HP_modules'] = hp_mod
+        out['revORC_mode'] = _brine.revorc_mode_code(orc_mod, hp_mod)
+        orc_brine = orc_mod * model._revorc['maps_by_p'][year]['orc_q_in_MW'][(d, h)]
+        heat_pumps.append((pyo.value(m.gen[REVORC_TECH, year, d, h]),
+                           pyo.value(m.efficiency[REVORC_TECH, year, d, h])))
+    res_by_p = getattr(model, '_geo_resource_by_p', None)
+    if res_by_p and GEO_TECH in model.technologies:
+        geo_net = pyo.value(m.gen[GEO_TECH, year, d, h])
+        if hasattr(m, 'reinject'):
+            geo_net -= pyo.value(m.reinject[year, d, h])
+        q = _brine.brine_heat_MW(geo_net, orc_brine, heat_pumps)
+        r = res_by_p[year]
+        out['Brine_heat_MW'] = q
+        out['T_reinjection_C'] = _brine.reinjection_temperature_C(
+            r['T_prod'], r['brine_mass_flow'], r['brine_cp'], q)
+    return out
+
+
+def _brine_columns_8760(model, year):
+    """The columns of _brine_columns mapped onto the 8760 hours of the year."""
+    d2r = model.tsa_by_period[year]['day_to_rep']
+    cache = {}
+    cols = {}
+    for hh in range(8760):
+        key = (d2r[hh // 24], hh % 24)
+        if key not in cache:
+            cache[key] = _brine_columns(model, year, *key)
+        for k, v in cache[key].items():
+            cols.setdefault(k, []).append(v)
+    return cols
+
+
 def save_rep_dispatch(model, results_dir):
     """Export the CONSISTENT representative-day dispatch (no 8760 reconstruction).
 
@@ -299,6 +357,7 @@ def save_rep_dispatch(model, results_dir):
                 if hasattr(m, 'orc_share') and hasattr(model, '_revorc'):
                     p_net = model._revorc['maps_by_p'][year]['orc_p_net_MW']
                     r['ORC_electricity_MW'] = pyo.value(m.orc_share[year, d, h]) * p_net[(d, h)]
+                r.update(_brine_columns(model, year, d, h))
                 rows.append(r)
         pd.DataFrame(rows).to_csv(results_dir / f'rep_dispatch_{year}.csv', index=False)
     logger.info("  Rep-level (consistent) dispatch CSVs saved")
@@ -436,6 +495,8 @@ def save_winter_dispatch_and_csv(model, results_dir):
             out[k] = np.array(v)
         if orc_el is not None:
             out['ORC_electricity_MW'] = orc_el
+        for k, v in _brine_columns_8760(model, year).items():
+            out[k] = np.array(v)
         pd.DataFrame(out).to_csv(results_dir / f'dispatch_hourly_{year}.csv', index=False)
 
         # ── clean winter panel ──
@@ -1009,6 +1070,8 @@ def export_excel(model, res, results_dir, comp_params=None):
                     for h in range(8760)
                 ]
                 row['Reinjection_MW'] = reinject_8760
+            for k, v in _brine_columns_8760(model, year).items():
+                row[k] = v
             pd.DataFrame(row).to_excel(writer, sheet_name=f'dispatch_{year}', index=False)
 
         # ── Mode analysis ─────────────────────────────────────────────────────

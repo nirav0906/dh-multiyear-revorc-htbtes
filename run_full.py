@@ -83,6 +83,7 @@ _CASE_DIR     = Path(__file__).parent.resolve()
 
 from dh_multiyear.data_loader import (load_all_munich_data, build_uc_params,
                                       network_temperatures)
+from dh_multiyear import brine
 from dh_multiyear.models.full_model import DistrictHeatingModelFull
 from dh_multiyear.utils.solver import get_solver_name
 from run_rd import (derive_saphea_capacities, derive_hthp_capex,
@@ -203,6 +204,7 @@ def _build_saphea_coupling_full(model, demand, resource_by_p):
         f"geo DU {min(q_geo_du.values()):.2f}–{max(q_geo_du.values()):.2f} MW"
     )
     model._saphea_design = derive_saphea_capacities(resource_by_p[periods[0]])
+    model._geo_resource_by_p = {p: dict(resource_by_p[p]) for p in periods}
 
 
 def _build_revorc_full(model, demand, resource_by_p, cfg):
@@ -801,6 +803,55 @@ def main():
     logger.info(f"Done. Results saved to: {results_dir}")
 
 
+def _save_full_dispatch_csv(model, p, results_dir, has_u):
+    """dispatch_<p>.csv: demand, heat per technology, reinjection, geothermal on/off,
+    revORC module split, mode codes, brine heat and reinjection temperature."""
+    m = model.model
+    hours = list(m.HOURS)
+    disp = {'Hour': hours,
+            'Demand_MW': [pyo.value(m.demand[p, h]) for h in hours]}
+    techs = [t for t in model.technologies if pyo.value(m.cap_total[t, p]) > 1e-2]
+    for t in techs:
+        disp[t] = [pyo.value(m.gen[t, p, h]) for h in hours]
+    disp['Reinjection_MW'] = [pyo.value(m.reinjection[p, h]) for h in hours]
+    if has_u:
+        disp['geo_on'] = [round(pyo.value(m.u[GEO_TECH, p, h])) for h in hours]
+    if hasattr(m, 'y_ci') and hasattr(m, 'y_ti'):
+        disp['Geo_mode'] = [brine.geo_mode_code(pyo.value(m.y_ci[p, h]), pyo.value(m.y_ti[p, h]))
+                            for h in hours]
+    has_revorc = hasattr(m, 'orc_share') and hasattr(model, '_revorc')
+    if has_revorc:
+        orc_mod = [pyo.value(m.orc_share[p, h]) for h in hours]
+        hp_mod = [pyo.value(m.hp_share[p, h]) for h in hours]
+        p_net = model._revorc['p_net'][p]
+        disp['ORC_electricity_MW'] = [orc_mod[h] * p_net[h] for h in hours]
+        disp['revORC_ORC_modules'] = orc_mod
+        disp['revORC_HP_modules'] = hp_mod
+        disp['revORC_mode'] = [brine.revorc_mode_code(orc_mod[h], hp_mod[h]) for h in hours]
+    res_by_p = getattr(model, '_geo_resource_by_p', None)
+    if res_by_p and GEO_TECH in model.technologies:
+        r = res_by_p[p]
+        q_brine, t_inj = [], []
+        for h in hours:
+            heat_pumps = []
+            if HTHP_TECH in model.technologies and hasattr(m, 'y_ci'):
+                heat_pumps.append((pyo.value(m.gen[HTHP_TECH, p, h]),
+                                   pyo.value(m.efficiency[HTHP_TECH, p, h])))
+            orc_brine = 0.0
+            if has_revorc:
+                orc_brine = orc_mod[h] * model._revorc['q_in'][p][h]
+                heat_pumps.append((pyo.value(m.gen[REVORC_TECH, p, h]),
+                                   pyo.value(m.efficiency[REVORC_TECH, p, h])))
+            geo_net = pyo.value(m.gen[GEO_TECH, p, h]) - pyo.value(m.reinjection[p, h])
+            q = brine.brine_heat_MW(geo_net, orc_brine, heat_pumps)
+            q_brine.append(q)
+            t_inj.append(brine.reinjection_temperature_C(
+                r['T_prod'], r['brine_mass_flow'], r['brine_cp'], q))
+        disp['Brine_heat_MW'] = q_brine
+        disp['T_reinjection_C'] = t_inj
+    pd.DataFrame(disp).to_csv(results_dir / f'dispatch_{p}.csv', index=False)
+
+
 def _save_full_results(model, results_dir, wall):
     """Extract NPV + geothermal-operation diagnostics (on/off, reinjection)."""
     m = model.model
@@ -868,17 +919,10 @@ def _save_full_results(model, results_dir, wall):
         results_dir / 'summary.csv', index=False)
     logger.info("\n" + df.to_string(index=False))
 
-    # Save the 2045 dispatch for inspection
-    p = years[-1]
-    disp = {'Hour': list(m.HOURS),
-            'Demand_MW': [pyo.value(m.demand[p, h]) for h in m.HOURS],
-            'Geothermal Heat': [pyo.value(m.gen[GEO_TECH, p, h]) for h in m.HOURS],
-            'Reinjection_MW': [pyo.value(m.reinjection[p, h]) for h in m.HOURS]}
-    if 'Gas Boiler' in model.technologies:
-        disp['Gas Boiler'] = [pyo.value(m.gen['Gas Boiler', p, h]) for h in m.HOURS]
-    if has_u:
-        disp['geo_on'] = [round(pyo.value(m.u[GEO_TECH, p, h])) for h in m.HOURS]
-    pd.DataFrame(disp).to_csv(results_dir / f'dispatch_{p}.csv', index=False)
+    # Hourly dispatch per milestone with the brine-side bookkeeping
+    # (modes, brine heat, reinjection temperature; see dh_multiyear/brine.py)
+    for p in years:
+        _save_full_dispatch_csv(model, p, results_dir, has_u)
 
 
 if __name__ == '__main__':
